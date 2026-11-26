@@ -1,0 +1,5 @@
+.DS_Store
+design/
+*.shots/
+.shots/
+node_modules/
