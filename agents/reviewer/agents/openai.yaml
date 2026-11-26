@@ -1,0 +1,8 @@
+interface:
+  display_name: "Independent Reviewer"
+  short_description: "Read-only brief-vs-diff review with file:line verdicts"
+  brand_color: "#0F766E"
+  default_prompt: "Use $reviewer to perform a read-only cold review of the current diff against the task brief."
+
+policy:
+  allow_implicit_invocation: true
