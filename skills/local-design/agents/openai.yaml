@@ -1,0 +1,8 @@
+interface:
+  display_name: "Local Design Canvas"
+  short_description: "Build, check, and export local .dc.html canvases"
+  brand_color: "#3158D4"
+  default_prompt: "Use $local-design to create a local design canvas and verify its rendered artboards."
+
+policy:
+  allow_implicit_invocation: true
