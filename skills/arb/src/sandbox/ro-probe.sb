@@ -1,0 +1,12 @@
+(version 1)
+(allow default)
+;; Enforce OS-level read-only boundary over the target repository worktree
+;; and external brief directories while permitting compiler/test probes in
+;; /private/tmp/arb-ro-*, localhost gRPC (agy), Nix store reads, and Keychain.
+(deny file-write*
+  (subpath (param "WORKTREE_REAL"))
+  (subpath (param "WORKTREE_DATA"))
+  (subpath (param "BRIEFS_REAL"))
+  (subpath (param "BRIEFS_DATA"))
+  (subpath (param "BRIEF_PARENT_REAL"))
+  (subpath (param "BRIEF_PARENT_DATA")))

@@ -1,0 +1,258 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { appendResultLine } from "../brief.ts";
+import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+
+function findCodexRolloutModel(sessionId: string): string | null {
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  const sessionsRoot = path.join(codexHome, "sessions");
+  if (!fs.existsSync(sessionsRoot)) return null;
+
+  // Walk newest year/month/day directories first to locate rollout-*<sessionId>.jsonl quickly
+  const walkNewest = (dir: string, depth: number): string | null => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+        b.name.localeCompare(a.name),
+      );
+    } catch {
+      return null;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isFile() && ent.name.includes(sessionId) && ent.name.endsWith(".jsonl")) {
+        try {
+          const head = fs.readFileSync(full, "utf8").slice(0, 16384);
+          for (const ln of head.split(/\r?\n/).slice(0, 12)) {
+            if (!ln.trim().startsWith("{")) continue;
+            const obj = JSON.parse(ln) as Record<string, unknown>;
+            const payload = obj.payload as Record<string, unknown> | undefined;
+            if (payload && typeof payload.model === "string" && payload.model) {
+              return payload.model;
+            }
+          }
+        } catch {
+          return null;
+        }
+      } else if (ent.isDirectory() && depth < 4) {
+        const hit = walkNewest(full, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
+  return walkNewest(sessionsRoot, 0);
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content) {
+    if (item && typeof item === "object" && "text" in item && typeof item.text === "string") {
+      parts.push(item.text);
+    }
+  }
+  return parts.join("\n");
+}
+
+export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
+  const codexBin = resolveExecutable("ARB_CODEX_BIN", "codex");
+  const promptText = fs.readFileSync(ctx.briefPath, "utf8");
+  const lastMsgFile = path.join(ctx.logsDir, `${ctx.attemptId}.codex-last.md`);
+  try {
+    fs.rmSync(lastMsgFile, { force: true });
+  } catch {
+    // Ignore missing file
+  }
+
+  let args: string[];
+  if (ctx.resumeSessionId) {
+    args = [
+      "exec",
+      "resume",
+      "-m",
+      ctx.model,
+      "-c",
+      `model_reasoning_effort="${ctx.effort}"`,
+      "--json",
+      "-o",
+      lastMsgFile,
+      ctx.resumeSessionId,
+      "-",
+    ];
+  } else if (ctx.forkSessionId) {
+    args = [
+      "exec",
+      "fork",
+      "-m",
+      ctx.model,
+      "-c",
+      `model_reasoning_effort="${ctx.effort}"`,
+      "-c",
+      `sandbox_mode="${ctx.permissionMode}"`,
+      "--json",
+      "-o",
+      lastMsgFile,
+      ctx.forkSessionId,
+      "-",
+    ];
+  } else {
+    args = [
+      "exec",
+      "-C",
+      ctx.worktree,
+      "-s",
+      ctx.permissionMode,
+      "-m",
+      ctx.model,
+      "-c",
+      `model_reasoning_effort="${ctx.effort}"`,
+      "--json",
+      "-o",
+      lastMsgFile,
+      "-",
+    ];
+  }
+
+  appendResultLine(ctx.resultPath, `[arb:codex] spawn ${codexBin} ${args.join(" ")}`);
+
+  let engineSessionId: string | null = ctx.resumeSessionId ?? null;
+  let observedModel: string | null = null;
+  let lastStreamReply = "";
+  const stderrChunks: string[] = [];
+
+  const handleJsonLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (!trimmed.startsWith("{")) {
+      appendResultLine(ctx.resultPath, trimmed);
+      return;
+    }
+    try {
+      const ev = JSON.parse(trimmed) as Record<string, unknown>;
+      const type = String(ev.type || "");
+
+      if (typeof ev.thread_id === "string" && ev.thread_id) {
+        engineSessionId = ev.thread_id;
+        ctx.onSession?.(engineSessionId, observedModel);
+      }
+      if (typeof ev.model === "string" && ev.model) {
+        observedModel = ev.model;
+      }
+
+      const payload =
+        ev.payload && typeof ev.payload === "object"
+          ? (ev.payload as Record<string, unknown>)
+          : null;
+      if (payload) {
+        if (typeof payload.id === "string" && type === "session_meta") {
+          engineSessionId = payload.id;
+          ctx.onSession?.(engineSessionId, observedModel);
+        }
+        if (typeof payload.model === "string" && payload.model) {
+          observedModel = payload.model;
+          if (engineSessionId) ctx.onSession?.(engineSessionId, observedModel);
+        }
+      }
+
+      // codex exec --json item events
+      const item =
+        ev.item && typeof ev.item === "object" ? (ev.item as Record<string, unknown>) : null;
+      if (item) {
+        const itemType = String(item.type || "");
+        if (itemType === "agent_message" && typeof item.text === "string") {
+          lastStreamReply = item.text;
+          appendResultLine(ctx.resultPath, `[codex:agent_message] (${item.text.length} chars)`);
+          return;
+        }
+        if (itemType === "command_execution") {
+          appendResultLine(
+            ctx.resultPath,
+            `[codex:cmd] ${String(item.command || "")} -> exit=${String(item.exit_code ?? "running")}`,
+          );
+          return;
+        }
+      }
+
+      if (payload && payload.type === "message" && payload.role === "assistant") {
+        const txt = extractTextFromContent(payload.content);
+        if (txt) lastStreamReply = txt;
+      }
+
+      if (type === "error" || type === "turn.failed") {
+        appendResultLine(ctx.resultPath, `[codex:${type}] ${trimmed}`);
+      } else if (type) {
+        appendResultLine(ctx.resultPath, `[codex:${type}]`);
+      }
+    } catch {
+      appendResultLine(ctx.resultPath, trimmed);
+    }
+  };
+
+  const exitCode = await new Promise<number>((resolve, reject) => {
+    const child = spawn(codexBin, args, {
+      cwd: ctx.worktree,
+      env: process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    child.stdin.write(promptText);
+    child.stdin.end();
+
+    let stdoutBuf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString("utf8");
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? "";
+      for (const ln of lines) handleJsonLine(ln);
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      const txt = chunk.toString("utf8");
+      stderrChunks.push(txt);
+      for (const ln of txt.split(/\r?\n/)) {
+        if (ln.trim()) appendResultLine(ctx.resultPath, `[codex:stderr] ${ln}`);
+      }
+    });
+
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
+      resolve(code ?? 1);
+    });
+  });
+
+  let replyText = "";
+  if (fs.existsSync(lastMsgFile)) {
+    replyText = fs.readFileSync(lastMsgFile, "utf8").trim();
+    try {
+      fs.rmSync(lastMsgFile, { force: true });
+    } catch {
+      // Ignore cleanup error
+    }
+  }
+  if (!replyText && lastStreamReply) {
+    replyText = lastStreamReply.trim();
+  }
+
+  if (!observedModel && engineSessionId) {
+    observedModel = findCodexRolloutModel(engineSessionId);
+  }
+
+  const errorMessage =
+    exitCode !== 0
+      ? stderrChunks.join("").trim().slice(-600) || `codex exited with code ${exitCode}`
+      : null;
+
+  return {
+    exitCode,
+    replyText,
+    engineSessionId,
+    observedModel,
+    errorMessage,
+  };
+}
