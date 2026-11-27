@@ -1,0 +1,8 @@
+interface:
+  display_name: "Arbiter (arb)"
+  short_description: "Multi-engine orchestration, cross-family review, and gated acceptance"
+  brand_color: "#1F6FEB"
+  default_prompt: "Use $arb to decompose this task, dispatch implementation and cross-family cold-read reviews, run the host gate, and adjudicate acceptance."
+
+policy:
+  allow_implicit_invocation: true
