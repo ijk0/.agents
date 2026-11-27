@@ -1,0 +1,15 @@
+#!/usr/bin/env bun
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { main } from "../src/cli.ts";
+
+// Always resolve through symlinks (~/.local/bin/arb or ~/.agents/skills/arb/bin/arb)
+// so relative lookups to src/sandbox/ro-probe.sb and ../../agents/reviewer/SKILL.md succeed.
+export const ARB_BIN_REALPATH = fs.realpathSync(fileURLToPath(import.meta.url));
+export const ARB_SKILL_DIR = path.dirname(path.dirname(ARB_BIN_REALPATH));
+
+if (import.meta.main) {
+  const exitCode = await main(process.argv.slice(2), { skillDir: ARB_SKILL_DIR });
+  process.exit(exitCode);
+}

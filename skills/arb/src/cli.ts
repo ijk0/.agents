@@ -1,0 +1,1390 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import {
+  AGY_MODEL_EFFORTS,
+  CLAUDE_ALLOWED_EFFORTS,
+  CODEX_ALLOWED_EFFORTS,
+  ConfigValidationError,
+  PI_ALLOWED_EFFORTS,
+  ROLE_BACKUPS,
+  ROLE_CODEX_ROUTES,
+  ROUTE_PRESETS,
+  classifyModelFamily,
+  ensureArbDirs,
+  getArbPaths,
+  loadConfig,
+  parseAgyModelAndEffort,
+  parseRouteShorthand,
+  saveConfig,
+  syncAgySettingsModel,
+  validateHostPreset,
+  validateRoleRoute,
+  type EngineName,
+  type KnownRole,
+  type ModelFamily,
+  type PermissionMode,
+  type RoleRoute,
+} from "./config.ts";
+import {
+  appendResultHeader,
+  appendResultLine,
+  buildReviewBrief,
+  deriveArtifactPaths,
+  nextReviewBriefPath,
+} from "./brief.ts";
+import {
+  colorEngineOrFamily,
+  colorSandbox,
+  colorStatus,
+  colorVerdict,
+  padAnsi,
+  renderQuotaBar,
+  style,
+} from "./color.ts";
+import { ArbDatabase, ArbGuardError, type AttemptRecord } from "./db.ts";
+import { runHostGate } from "./gate.ts";
+import { buildHandoffBundle } from "./handoff.ts";
+import {
+  fetchAgyQuotaLive,
+  formatDurationCompact,
+  handlePreInvocationHook,
+  handleStopHook,
+  readQuotaCache,
+  resolveActive5hBucketId,
+} from "./quota.ts";
+import { computeProjectSlug, computeTreeHash, resolveWorktree } from "./tree.ts";
+import { runAgyEngine } from "./engines/agy.ts";
+import { runClaudeEngine } from "./engines/claude.ts";
+import { runCodexEngine } from "./engines/codex.ts";
+import { runPiEngine } from "./engines/pi.ts";
+import { resolveExecutable } from "./engines/types.ts";
+
+export interface CliContext {
+  skillDir: string;
+}
+
+function pad(str: string, width: number): string {
+  return str.length >= width ? str : str + " ".repeat(width - str.length);
+}
+
+function printHelp(): void {
+  const h = style.boldCyan;
+  const c = style.green;
+  const text = `${style.bold("arb")} - vendor-agnostic multi-engine orchestration control plane
+
+${h("Usage:")}
+  ${c("arb")} [config] [--json] [--color | --no-color]
+  ${c("arb set host")} <profile> [--effort <tier>] [--sync-agy]
+  ${c("arb set role")} <role> <preset-or-codex-or-engine:model[@effort]> [--sandbox <read-only|workspace-write>]
+  ${c("arb host")} [profile] [--print-cmd] [-- <extra-args...>]
+
+  ${c("arb quota")} [--json]
+  ${c("arb handoff")} [codex-astra|codex-sol|claude-opus|...] [-C <dir>] [--no-launch] [--print-cmd] [--json]
+
+  ${c("arb run")} --role <role> --brief <file.md> [--task <id>] [-C <dir>] [--codex | --fallback-codex]
+          [--engine <codex|claude|agy|pi>] [--model <id>] [--effort <tier>]
+          [--resume <attempt-id> | --fork <attempt-id>] [--important] [--detach] [--json]
+
+  ${c("arb review")} --brief <impl-brief.md> [--task <id>] [-C <dir>]
+             [--reply <reply.md>] [--scope <text>] [--base <git-rev>]
+             [--extra-file <file.md>] [--important | --three-way] [--impl-family <family>]
+             [--cross-model <engine:model[@effort]>] [--no-launch] [--detach] [--json]
+
+  ${c("arb wait")} <attempt-id...> [--timeout <sec>] [--json]
+  ${c("arb status")} [--task <id>] [-C <dir>] [--all] [--json]
+  ${c("arb reconcile")} [-C <dir>] [--all] [--abandon-dead] [--json]
+
+  ${c("arb gate")} --task <id> [-C <dir>] [--report-dir <dir>] [--expect-reports <N>] -- <command...>
+  ${c("arb accept")} --task <id> [-C <dir>] [--important] [--json]
+  ${c("arb reject")} --task <id> [-C <dir>] --subsystem <name> --kind <kind> --note <text>
+  ${c("arb reset-stop")} --task <id> [-C <dir>]
+`;
+  process.stdout.write(text);
+}
+
+function parseFlags(argv: string[]): {
+  positionals: string[];
+  flags: Record<string, string | boolean>;
+  passthrough: string[];
+} {
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  let passthrough: string[] = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      passthrough = argv.slice(i + 1);
+      break;
+    }
+    if (arg === "-C") {
+      const val = argv[i + 1];
+      if (!val) throw new Error("-C requires a directory argument");
+      flags.C = val;
+      i += 1;
+      continue;
+    }
+    if (arg === "-h" || arg === "--help") {
+      flags.help = true;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx > 2) {
+        flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
+        continue;
+      }
+      const key = arg.slice(2);
+      const booleanFlags = new Set([
+        "json",
+        "detach",
+        "foreground",
+        "important",
+        "three-way",
+        "codex",
+        "fallback-codex",
+        "refresh-quiet",
+        "no-launch",
+        "sync-agy",
+        "all",
+        "abandon-dead",
+        "print-cmd",
+        "write",
+        "color",
+        "no-color",
+        "help",
+      ]);
+      if (booleanFlags.has(key)) {
+        flags[key] = true;
+      } else {
+        const next = argv[i + 1];
+        if (next === undefined || next.startsWith("-")) {
+          throw new Error(`flag --${key} requires a value`);
+        }
+        flags[key] = next;
+        i += 1;
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+
+  return { positionals, flags, passthrough };
+}
+
+function inferTaskIdFromBrief(briefPath: string): string {
+  return path.basename(briefPath, ".md").replace(/^\d{8,14}[-_]?/, "") || "task";
+}
+
+function allowedEffortText(engine: EngineName, model: string): string {
+  if (engine === "agy") {
+    const allowed = AGY_MODEL_EFFORTS[model];
+    return allowed ? allowed.join("|") : "low|medium|high";
+  }
+  if (engine === "claude") return CLAUDE_ALLOWED_EFFORTS.join("|");
+  if (engine === "codex") return CODEX_ALLOWED_EFFORTS.join("|");
+  return PI_ALLOWED_EFFORTS.join("|");
+}
+
+function cmdConfig(asJson: boolean): number {
+  const paths = getArbPaths();
+  const cfg = loadConfig(paths.arbHome);
+
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify({ paths, config: cfg, presets: ROUTE_PRESETS }, null, 2)}\n`);
+    return 0;
+  }
+
+  const lines: string[] = [
+    `${style.boldCyan("arb control plane")} ${style.dim(`(${paths.arbHome})`)}`,
+    `  ${style.dim("config :")} ${paths.configPath}`,
+    `  ${style.dim("db     :")} ${paths.dbPath}`,
+    `  ${style.dim("briefs :")} ${paths.briefsRoot}`,
+    "",
+    style.boldCyan("Host Presets:"),
+    `  ${style.bold(pad("ACTIVE", 6))}  ${style.bold(pad("PROFILE", 14))}  ${style.bold(pad("CLI", 7))}  ${style.bold(pad("EFFECTIVE SLUG / MODEL", 30))}  ${style.bold(pad("EFFORT", 8))}  ${style.bold("ALLOWED")}`,
+    `  ${style.dim("-".repeat(92))}`,
+  ];
+
+  for (const [name, host] of Object.entries(cfg.hosts)) {
+    const isActive = name === cfg.default_host;
+    const activeCell = isActive
+      ? padAnsi(style.boldGreen("[x]"), 6)
+      : padAnsi(style.dim("[ ]"), 6);
+    const profileCell = isActive
+      ? padAnsi(style.boldGreen(name), 14)
+      : pad(name, 14);
+    const effective =
+      host.cli === "agy" ? parseAgyModelAndEffort(host.model, host.effort).slug : host.model;
+    const fam = classifyModelFamily(host.model);
+    const cliCell = padAnsi(colorEngineOrFamily(host.cli, host.cli), 7);
+    const modelCell = padAnsi(colorEngineOrFamily(effective, fam), 30);
+    const effortCell = padAnsi(
+      host.effort === "max" || host.effort === "xhigh"
+        ? style.boldMagenta(host.effort)
+        : style.bold(host.effort),
+      8,
+    );
+    const allowed = allowedEffortText(host.cli as EngineName, host.model);
+    lines.push(
+      `  ${activeCell}  ${profileCell}  ${cliCell}  ${modelCell}  ${effortCell}  ${style.dim(allowed)}`,
+    );
+  }
+
+  lines.push(
+    "",
+    style.boldCyan("Role Routing Matrix:"),
+    `  ${style.bold(pad("ROLE", 17))}  ${style.bold(pad("PRIMARY (ENGINE:MODEL@EFFORT)", 34))}  ${style.bold(pad("SANDBOX", 15))}  ${style.bold(pad("CODEX (SOL/ASTRA)", 18))}  ${style.bold("BACKUPS")}`,
+    `  ${style.dim("-".repeat(122))}`,
+  );
+
+  for (const [role, route] of Object.entries(cfg.roles)) {
+    const effectiveModel =
+      route.engine === "agy" ? parseAgyModelAndEffort(route.model, route.effort).slug : route.model;
+    const primaryStr =
+      route.engine === "agy"
+        ? `agy:${effectiveModel}`
+        : `${route.engine}:${effectiveModel}@${route.effort}`;
+    const fam = classifyModelFamily(route.model);
+    const codexAlias =
+      role in ROLE_CODEX_ROUTES ? ROLE_CODEX_ROUTES[role as KnownRole] : "codex-astra-xhigh";
+    const backups =
+      role in ROLE_BACKUPS ? ROLE_BACKUPS[role as KnownRole].join(", ") : "pi-deepseek-flash";
+    lines.push(
+      `  ${padAnsi(style.bold(role), 17)}  ${padAnsi(colorEngineOrFamily(primaryStr, fam), 34)}  ${padAnsi(colorSandbox(route.sandbox), 15)}  ${padAnsi(style.green(codexAlias), 18)}  ${style.dim(backups)}`,
+    );
+  }
+
+  lines.push(
+    "",
+    style.boldCyan("Route Presets (`arb set role <role> <preset>`):"),
+  );
+  for (const [alias, target] of Object.entries(ROUTE_PRESETS)) {
+    const enginePrefix = target.split(":")[0] || "";
+    lines.push(
+      `  ${padAnsi(colorEngineOrFamily(alias, enginePrefix), 20)} ${style.dim("->")} ${target}`,
+    );
+  }
+
+  process.stdout.write(`${lines.join("\n")}\n`);
+  return 0;
+}
+
+function cmdSet(positionals: string[], flags: Record<string, string | boolean>): number {
+  const kind = positionals[0];
+  const cfg = loadConfig();
+
+  if (kind === "host") {
+    const profile = positionals[1];
+    if (!profile) {
+      throw new Error("usage: arb set host <profile> [--effort <tier>] [--sync-agy]");
+    }
+    const existing = cfg.hosts[profile];
+    if (!existing) {
+      throw new ConfigValidationError(
+        `unknown host profile "${profile}" (available: ${Object.keys(cfg.hosts).join(", ")})`,
+      );
+    }
+    const nextEffort = typeof flags.effort === "string" ? flags.effort : existing.effort;
+    const validated = validateHostPreset(profile, { ...existing, effort: nextEffort });
+    cfg.hosts[profile] = validated;
+    cfg.default_host = profile;
+    const savedPath = saveConfig(cfg);
+
+    let syncedInfo = "";
+    if (flags["sync-agy"] && validated.cli === "agy") {
+      const slug = parseAgyModelAndEffort(validated.model, validated.effort).slug;
+      if (syncAgySettingsModel(slug)) {
+        syncedInfo = ` (synced ~/.gemini/antigravity-cli/settings.json -> ${slug})`;
+      }
+    }
+
+    process.stdout.write(
+      `${style.boldGreen("[arb]")} default_host = ${style.boldCyan(profile)} (${validated.cli} :: ${validated.model} @ ${validated.effort}) ${style.dim(`saved to ${savedPath}`)}${syncedInfo}\n`,
+    );
+    return 0;
+  }
+
+  if (kind === "role") {
+    const roleName = positionals[1];
+    const spec = positionals[2];
+    if (!roleName || !spec) {
+      throw new Error(
+        "usage: arb set role <role> <engine:model[@effort]> [--sandbox <read-only|workspace-write>]",
+      );
+    }
+    const prev = cfg.roles[roleName];
+    const sandbox =
+      (typeof flags.sandbox === "string" ? (flags.sandbox as PermissionMode) : undefined) ||
+      prev?.sandbox ||
+      "read-only";
+    const parsed = parseRouteShorthand(spec, sandbox, roleName);
+    const validated = validateRoleRoute(roleName, parsed);
+    cfg.roles[roleName] = validated;
+    const savedPath = saveConfig(cfg);
+    process.stdout.write(
+      `${style.boldGreen("[arb]")} role.${style.bold(roleName)} = ${colorEngineOrFamily(`${validated.engine}:${validated.model}@${validated.effort}`, classifyModelFamily(validated.model))} (${colorSandbox(validated.sandbox)}) ${style.dim(`saved to ${savedPath}`)}\n`,
+    );
+    return 0;
+  }
+
+  throw new Error("usage: arb set <host|role> ...");
+}
+
+async function cmdHost(
+  positionals: string[],
+  flags: Record<string, string | boolean>,
+  passthrough: string[],
+): Promise<number> {
+  const cfg = loadConfig();
+  const profileName = positionals[0] || cfg.default_host;
+  const preset = cfg.hosts[profileName];
+  if (!preset) {
+    throw new ConfigValidationError(
+      `unknown host profile "${profileName}" (available: ${Object.keys(cfg.hosts).join(", ")})`,
+    );
+  }
+
+  let bin: string;
+  let args: string[];
+  if (preset.cli === "agy") {
+    bin = resolveExecutable("ARB_AGY_BIN", "agy");
+    const { slug } = parseAgyModelAndEffort(preset.model, preset.effort);
+    args = ["--model", slug, ...passthrough];
+  } else if (preset.cli === "claude") {
+    bin = resolveExecutable("ARB_CLAUDE_BIN", "claude");
+    args = ["--model", preset.model, "--effort", preset.effort, ...passthrough];
+  } else if (preset.cli === "pi") {
+    bin = resolveExecutable("ARB_PI_BIN", "pi");
+    const slashIdx = preset.model.indexOf("/");
+    const modelFlags =
+      slashIdx > 0
+        ? ["--provider", preset.model.slice(0, slashIdx), "--model", preset.model.slice(slashIdx + 1)]
+        : ["--model", preset.model];
+    args = [...modelFlags, "--thinking", preset.effort, ...passthrough];
+  } else {
+    bin = resolveExecutable("ARB_CODEX_BIN", "codex");
+    args = ["-m", preset.model, "-c", `model_reasoning_effort="${preset.effort}"`, ...passthrough];
+  }
+
+  if (flags["print-cmd"]) {
+    process.stdout.write(`${bin} ${args.join(" ")}\n`);
+    return 0;
+  }
+
+  return await new Promise<number>((resolve, reject) => {
+    const child = spawn(bin, args, {
+      cwd: process.cwd(),
+      env: process.env,
+      stdio: "inherit",
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve(code ?? 0));
+  });
+}
+
+async function executeWorkerInProcess(attemptId: string, skillDir: string): Promise<number> {
+  const paths = ensureArbDirs();
+  const db = new ArbDatabase(paths.arbHome);
+  try {
+    const attempt = db.getAttempt(attemptId);
+    if (!attempt) {
+      throw new Error(`attempt not found: ${attemptId}`);
+    }
+    db.bindAttemptPid(attemptId, process.pid);
+
+    let resumeSessionId: string | undefined;
+    let forkSessionId: string | undefined;
+
+    if (attempt.resume_from) {
+      const prev = db.getAttempt(attempt.resume_from);
+      resumeSessionId = prev?.engine_session_id ?? undefined;
+    }
+    if (attempt.fork_from) {
+      const prev = db.getAttempt(attempt.fork_from);
+      forkSessionId = prev?.engine_session_id ?? undefined;
+    }
+
+    const engineCtx = {
+      attemptId: attempt.attempt_id,
+      taskId: attempt.task_id,
+      role: attempt.role,
+      skillDir,
+      arbHome: paths.arbHome,
+      briefsRootDir: paths.briefsRoot,
+      logsDir: paths.logsDir,
+      piSessionsDir: paths.piSessionsDir,
+      worktree: attempt.worktree,
+      briefPath: attempt.brief_path,
+      resultPath: attempt.result_path,
+      model: attempt.requested_model,
+      effort: attempt.requested_effort,
+      permissionMode: attempt.permission_mode,
+      resumeSessionId,
+      forkSessionId,
+      onSession: (sid: string, obsModel?: string | null) => {
+        db.updateAttemptSession(attempt.attempt_id, sid, obsModel);
+      },
+    };
+
+    let res;
+    if (attempt.engine === "codex") {
+      res = await runCodexEngine(engineCtx);
+    } else if (attempt.engine === "claude") {
+      res = await runClaudeEngine(engineCtx);
+    } else if (attempt.engine === "agy") {
+      res = await runAgyEngine(engineCtx);
+    } else {
+      res = await runPiEngine(engineCtx);
+    }
+
+    const endTreeHash = computeTreeHash(attempt.worktree);
+    const finalized = db.finalizeAttempt({
+      attemptId: attempt.attempt_id,
+      exitCode: res.exitCode,
+      replyText: res.replyText,
+      observedModel: res.observedModel,
+      engineSessionId: res.engineSessionId,
+      errorMessage: res.errorMessage,
+      endTreeHash,
+    });
+
+    appendResultLine(
+      attempt.result_path,
+      `[arb] finished attempt=${finalized.attempt_id} status=${finalized.status} verdict=${finalized.verdict ?? "-"} exit=${finalized.exit_code ?? 0} reply=${finalized.reply_path}`,
+    );
+    if (finalized.error_message) {
+      appendResultLine(attempt.result_path, `[arb] error: ${finalized.error_message}`);
+    }
+
+    return finalized.status === "completed" ? 0 : (finalized.exit_code ?? 1);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const attempt = db.getAttempt(attemptId);
+    if (attempt) {
+      const endTree = fs.existsSync(attempt.worktree)
+        ? computeTreeHash(attempt.worktree)
+        : (attempt.start_tree_hash ?? "");
+      db.finalizeAttempt({
+        attemptId,
+        exitCode: 1,
+        replyText: "",
+        errorMessage: msg,
+        endTreeHash: endTree,
+      });
+      appendResultLine(attempt.result_path, `[arb] worker fatal error: ${msg}`);
+    }
+    return 1;
+  } finally {
+    db.close();
+  }
+}
+
+function launchAttempt(opts: {
+  db: ArbDatabase;
+  skillDir: string;
+  taskId: string;
+  worktree: string;
+  roleName: string;
+  route: RoleRoute;
+  briefPath: string;
+  resumeFrom?: string;
+  forkFrom?: string;
+  important?: boolean;
+}): AttemptRecord {
+  const realWorktree = resolveWorktree(opts.worktree);
+  const projectSlug = computeProjectSlug(realWorktree);
+  const artifacts = deriveArtifactPaths(opts.briefPath);
+
+  if (!fs.existsSync(artifacts.briefPath) || fs.statSync(artifacts.briefPath).size === 0) {
+    throw new ArbGuardError("MISSING_BRIEF", `brief file missing or empty: ${artifacts.briefPath}`);
+  }
+
+  const startTreeHash = computeTreeHash(realWorktree);
+  const attempt = opts.db.createAttempt({
+    taskId: opts.taskId,
+    projectSlug,
+    worktree: realWorktree,
+    role: opts.roleName,
+    engine: opts.route.engine,
+    requestedModel: opts.route.model,
+    requestedEffort: opts.route.effort,
+    permissionMode: opts.route.sandbox,
+    resumeFrom: opts.resumeFrom,
+    forkFrom: opts.forkFrom,
+    briefPath: artifacts.briefPath,
+    resultPath: artifacts.resultPath,
+    replyPath: artifacts.replyPath,
+    startTreeHash,
+    important: opts.important,
+  });
+
+  // Remove any previous run's .reply.md so its existence means THIS run produced a reply
+  try {
+    fs.rmSync(artifacts.replyPath, { force: true });
+  } catch {
+    // Ignore missing reply file
+  }
+
+  appendResultHeader(artifacts.resultPath, {
+    attemptId: attempt.attempt_id,
+    taskId: attempt.task_id,
+    role: attempt.role,
+    engine: attempt.engine,
+    model: attempt.requested_model,
+    effort: attempt.requested_effort,
+    permissionMode: attempt.permission_mode,
+  });
+
+  const arbEntrypoint = path.join(opts.skillDir, "bin", "arb");
+  const child = spawn(process.execPath, [arbEntrypoint, "_worker", attempt.attempt_id], {
+    cwd: realWorktree,
+    env: process.env,
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+
+  if (child.pid) {
+    opts.db.bindAttemptPid(attempt.attempt_id, child.pid);
+  }
+
+  return opts.db.getAttempt(attempt.attempt_id)!;
+}
+
+async function waitForAttempts(opts: {
+  attemptIds: string[];
+  timeoutSec: number;
+  asJson: boolean;
+}): Promise<number> {
+  const deadline = Date.now() + opts.timeoutSec * 1000;
+  const db = new ArbDatabase();
+
+  try {
+    while (true) {
+      db.refreshStaleRunningStates();
+      const records = opts.attemptIds.map((id) => {
+        const row = db.getAttempt(id);
+        if (!row) throw new ArbGuardError("UNKNOWN_ATTEMPT", `attempt not found: ${id}`);
+        return row;
+      });
+
+      // If any attempt slipped into 'unknown' because its worker exited right as we checked,
+      // run a non-destructive reconcile pass to recover landed .reply.md / raw-reply.md.
+      if (records.some((r) => r.status === "unknown")) {
+        db.reconcile();
+      }
+
+      const refreshed = opts.attemptIds.map((id) => db.getAttempt(id)!);
+      const stillRunning = refreshed.some((r) => r.status === "running");
+
+      if (!stillRunning) {
+        if (opts.asJson) {
+          process.stdout.write(`${JSON.stringify({ attempts: refreshed }, null, 2)}\n`);
+        } else {
+          for (const rec of refreshed) {
+            process.stdout.write(
+              `[arb] attempt=${rec.attempt_id} role=${rec.role} engine=${rec.engine} status=${rec.status}${rec.verdict ? ` verdict=${rec.verdict}` : ""} reply=${rec.reply_path}\n`,
+            );
+            if (rec.error_message) {
+              process.stderr.write(`[arb] error (${rec.attempt_id}): ${rec.error_message}\n`);
+            } else if (fs.existsSync(rec.reply_path)) {
+              const reply = fs.readFileSync(rec.reply_path, "utf8").trim();
+              process.stdout.write(`${reply}\n`);
+            }
+          }
+        }
+
+        if (refreshed.every((r) => r.status === "completed")) return 0;
+        if (refreshed.some((r) => r.exit_code === 3)) return 3;
+        return 1;
+      }
+
+      if (Date.now() >= deadline) {
+        process.stderr.write(
+          `[arb] wait timed out after ${opts.timeoutSec}s (worker continues detached; re-run: arb wait ${opts.attemptIds.join(" ")})\n`,
+        );
+        return 2;
+      }
+
+      await Bun.sleep(200);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdRun(
+  positionals: string[],
+  flags: Record<string, string | boolean>,
+  ctx: CliContext,
+): Promise<number> {
+  const cfg = loadConfig();
+  const briefArg = (typeof flags.brief === "string" ? flags.brief : positionals[0]) || "";
+  if (!briefArg) {
+    throw new Error("usage: arb run --role <role> --brief <file.md> [--task <id>] [-C <dir>]");
+  }
+
+  const defaultRole = flags.write ? "implement" : "explore";
+  const roleName = typeof flags.role === "string" ? flags.role : defaultRole;
+  const baseRoute = cfg.roles[roleName];
+  if (!baseRoute && !(flags.engine && flags.model) && !flags.codex) {
+    throw new ConfigValidationError(
+      `unknown role "${roleName}" (configured roles: ${Object.keys(cfg.roles).join(", ")})`,
+    );
+  }
+
+  let effectiveBase: RoleRoute = baseRoute!;
+  let useCodexRoute = Boolean(flags.codex);
+
+  if (!useCodexRoute && flags["fallback-codex"] && baseRoute?.engine === "agy") {
+    const bucketId = resolveActive5hBucketId(baseRoute.model);
+    let snap = readQuotaCache();
+    if (!snap || process.env.ARB_MOCK_QUOTA_JSON || process.env.ARB_MOCK_QUOTA_FILE) {
+      try {
+        snap = fetchAgyQuotaLive();
+      } catch {
+        // Ignore quota fetch errors and proceed normally
+      }
+    }
+    const bucket = snap?.buckets.find((b) => b.id === bucketId);
+    if (bucket && bucket.remainingFraction <= 0.01) {
+      useCodexRoute = true;
+      process.stderr.write(
+        `[arb] agy bucket ${bucketId} exhausted (${(bucket.remainingFraction * 100).toFixed(1)}%); auto-routing role "${roleName}" to Codex.\n`,
+      );
+    }
+  }
+
+  if (useCodexRoute) {
+    const fallbackSandbox: PermissionMode =
+      baseRoute?.sandbox || (flags.write ? "workspace-write" : "read-only");
+    const codexPreset =
+      roleName in ROLE_CODEX_ROUTES
+        ? ROLE_CODEX_ROUTES[roleName as KnownRole]
+        : fallbackSandbox === "workspace-write"
+          ? "codex-sol-max"
+          : "codex-astra-xhigh";
+    effectiveBase = parseRouteShorthand(codexPreset, fallbackSandbox, roleName);
+  }
+
+  const chosenEngine = (
+    typeof flags.engine === "string" ? flags.engine : effectiveBase.engine
+  ) as EngineName;
+  const chosenModel = typeof flags.model === "string" ? flags.model : effectiveBase.model;
+
+  let chosenEffort: string;
+  if (typeof flags.effort === "string") {
+    chosenEffort = flags.effort;
+  } else if (chosenEngine === "agy") {
+    chosenEffort =
+      chosenEngine === effectiveBase?.engine && chosenModel === effectiveBase?.model
+        ? effectiveBase.effort
+        : parseAgyModelAndEffort(chosenModel).effort;
+  } else if (chosenEngine === effectiveBase?.engine) {
+    chosenEffort = effectiveBase.effort;
+  } else {
+    chosenEffort = chosenEngine === "claude" ? "max" : chosenEngine === "codex" ? "xhigh" : "high";
+  }
+
+  const candidateRoute: RoleRoute = {
+    engine: chosenEngine,
+    model: chosenModel,
+    effort: chosenEffort,
+    sandbox:
+      typeof flags.sandbox === "string"
+        ? (flags.sandbox as PermissionMode)
+        : flags.write
+          ? "workspace-write"
+          : effectiveBase.sandbox,
+  };
+  const validatedRoute = validateRoleRoute(roleName, candidateRoute);
+
+  const worktree = resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const taskId = typeof flags.task === "string" ? flags.task : inferTaskIdFromBrief(briefArg);
+  const resumeFrom = typeof flags.resume === "string" ? flags.resume : undefined;
+  const forkFrom = typeof flags.fork === "string" ? flags.fork : undefined;
+
+  const db = new ArbDatabase();
+  let launched: AttemptRecord;
+  try {
+    launched = launchAttempt({
+      db,
+      skillDir: ctx.skillDir,
+      taskId,
+      worktree,
+      roleName,
+      route: validatedRoute,
+      briefPath: briefArg,
+      resumeFrom,
+      forkFrom,
+      important: Boolean(flags.important),
+    });
+  } finally {
+    db.close();
+  }
+
+  if (flags.detach) {
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(launched, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `[arb] detached attempt-id: ${launched.attempt_id} pid=${launched.pid ?? "?"} result=${launched.result_path}\n`,
+      );
+    }
+    return 0;
+  }
+
+  if (!flags.json) {
+    process.stdout.write(
+      `[arb] launched attempt-id: ${launched.attempt_id} (pid=${launched.pid ?? "?"}) -> watching...\n`,
+    );
+  }
+
+  return await waitForAttempts({
+    attemptIds: [launched.attempt_id],
+    timeoutSec: typeof flags.timeout === "string" ? Number(flags.timeout) : 3600,
+    asJson: Boolean(flags.json),
+  });
+}
+
+async function cmdReview(
+  positionals: string[],
+  flags: Record<string, string | boolean>,
+  ctx: CliContext,
+): Promise<number> {
+  const cfg = loadConfig();
+  const implBrief = (typeof flags.brief === "string" ? flags.brief : positionals[0]) || "";
+  if (!implBrief) {
+    throw new Error(
+      "usage: arb review --brief <impl-brief.md> [--task <id>] [-C <dir>] [--important]",
+    );
+  }
+  if (flags.write) {
+    throw new ArbGuardError("READONLY_REQUIRED", "arb review is strictly read-only; --write refused");
+  }
+
+  const worktree = resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const projectSlug = computeProjectSlug(worktree);
+  const taskId = typeof flags.task === "string" ? flags.task : inferTaskIdFromBrief(implBrief);
+  const implArtifacts = deriveArtifactPaths(implBrief);
+  const replyPath =
+    typeof flags.reply === "string" ? path.resolve(flags.reply) : implArtifacts.replyPath;
+  const baseRev = typeof flags.base === "string" ? flags.base : undefined;
+  const scope =
+    typeof flags.scope === "string"
+      ? flags.scope
+      : baseRev
+        ? `commits and working-tree diff since ${baseRev} (\`git diff ${baseRev}\` + untracked files)`
+        : "uncommitted working-tree changes (`git diff` + untracked files)";
+  const extraFilePath = typeof flags["extra-file"] === "string" ? flags["extra-file"] : undefined;
+  const isThreeWay = Boolean(flags["three-way"]);
+  const isImportant = Boolean(flags.important || isThreeWay);
+
+  // Build cold_review brief
+  const coldBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "review");
+  buildReviewBrief({
+    skillDir: ctx.skillDir,
+    implBriefPath: implArtifacts.briefPath,
+    replyPath,
+    scope,
+    extraFilePath,
+    outPath: coldBriefPath,
+    legLabel: "cold_review",
+  });
+
+  const coldBase = cfg.roles.cold_review!;
+  const coldRoute = validateRoleRoute("cold_review", {
+    ...coldBase,
+    effort:
+      typeof flags.effort === "string"
+        ? flags.effort
+        : isImportant && coldBase.engine === "codex"
+          ? "max"
+          : coldBase.effort,
+    sandbox: "read-only",
+  });
+
+  let crossRoleName: "cross_review" | "cross_review_alt" | null = null;
+  let crossRoute: RoleRoute | null = null;
+  let crossBriefPath: string | null = null;
+
+  let thirdRoleName: "cross_review_alt" | null = null;
+  let thirdRoute: RoleRoute | null = null;
+  let thirdBriefPath: string | null = null;
+
+  const db = new ArbDatabase();
+  try {
+    if (isImportant) {
+      const explicitImplFam =
+        typeof flags["impl-family"] === "string"
+          ? (flags["impl-family"] as ModelFamily)
+          : undefined;
+      const taskRow = db.getTask(projectSlug, taskId);
+      const implFamily: ModelFamily = explicitImplFam || taskRow?.latest_impl_family || "gpt";
+
+      if (typeof flags["cross-model"] === "string") {
+        const parsedCross = validateRoleRoute(
+          "cross_review",
+          parseRouteShorthand(flags["cross-model"], "read-only"),
+        );
+        db.assertCrossFamilyOrthogonal(implFamily, parsedCross.model);
+        crossRoleName = "cross_review";
+        crossRoute = parsedCross;
+      } else {
+        const primaryCross = cfg.roles.cross_review!;
+        const altCross = cfg.roles.cross_review_alt!;
+        const selected = db.selectCrossReviewRole({
+          projectSlug,
+          taskId,
+          explicitImplFamily: implFamily,
+          crossFamily: classifyModelFamily(primaryCross.model),
+          altFamily: classifyModelFamily(altCross.model),
+        });
+        crossRoleName = selected.chosenRole;
+        crossRoute = validateRoleRoute(crossRoleName, {
+          ...cfg.roles[crossRoleName]!,
+          sandbox: "read-only",
+        });
+      }
+
+      crossBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "cross-review");
+      buildReviewBrief({
+        skillDir: ctx.skillDir,
+        implBriefPath: implArtifacts.briefPath,
+        replyPath,
+        scope,
+        extraFilePath,
+        outPath: crossBriefPath,
+        legLabel: `${crossRoleName}:${crossRoute.engine}:${crossRoute.model}`,
+      });
+
+      if (isThreeWay) {
+        const altCandidate = validateRoleRoute("cross_review_alt", {
+          ...cfg.roles.cross_review_alt!,
+          sandbox: "read-only",
+        });
+        const coldFam = classifyModelFamily(coldRoute.model);
+        const crossFam = classifyModelFamily(crossRoute.model);
+        const thirdFam = classifyModelFamily(altCandidate.model);
+        if (thirdFam === coldFam || thirdFam === crossFam) {
+          throw new ArbGuardError(
+            "SELF_FAMILY_REVIEW_FORBIDDEN",
+            `--three-way requires 3 distinct model families, got cold=${coldFam}, cross=${crossFam}, third=${thirdFam}`,
+          );
+        }
+        thirdRoleName = "cross_review_alt";
+        thirdRoute = altCandidate;
+        thirdBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "third-review");
+        buildReviewBrief({
+          skillDir: ctx.skillDir,
+          implBriefPath: implArtifacts.briefPath,
+          replyPath,
+          scope,
+          extraFilePath,
+          outPath: thirdBriefPath,
+          legLabel: `three_way:${thirdRoute.engine}:${thirdRoute.model}`,
+        });
+      }
+    }
+
+    if (flags["no-launch"]) {
+      const written = [
+        coldBriefPath,
+        ...(crossBriefPath ? [crossBriefPath] : []),
+        ...(thirdBriefPath ? [thirdBriefPath] : []),
+      ];
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify({ reviewBriefs: written }, null, 2)}\n`);
+      } else {
+        for (const p of written) process.stdout.write(`[arb] review brief written: ${p}\n`);
+      }
+      return 0;
+    }
+
+    const launched: AttemptRecord[] = [];
+    launched.push(
+      launchAttempt({
+        db,
+        skillDir: ctx.skillDir,
+        taskId,
+        worktree,
+        roleName: "cold_review",
+        route: coldRoute,
+        briefPath: coldBriefPath,
+        important: isImportant,
+      }),
+    );
+
+    if (crossRoleName && crossRoute && crossBriefPath) {
+      launched.push(
+        launchAttempt({
+          db,
+          skillDir: ctx.skillDir,
+          taskId,
+          worktree,
+          roleName: crossRoleName,
+          route: crossRoute,
+          briefPath: crossBriefPath,
+          important: true,
+        }),
+      );
+    }
+
+    if (thirdRoleName && thirdRoute && thirdBriefPath) {
+      launched.push(
+        launchAttempt({
+          db,
+          skillDir: ctx.skillDir,
+          taskId,
+          worktree,
+          roleName: thirdRoleName,
+          route: thirdRoute,
+          briefPath: thirdBriefPath,
+          important: true,
+        }),
+      );
+    }
+
+    if (flags.detach) {
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify({ attempts: launched }, null, 2)}\n`);
+      } else {
+        for (const att of launched) {
+          process.stdout.write(
+            `[arb] detached review attempt-id: ${att.attempt_id} role=${att.role} engine=${att.engine} result=${att.result_path}\n`,
+          );
+        }
+      }
+      return 0;
+    }
+
+    return await waitForAttempts({
+      attemptIds: launched.map((a) => a.attempt_id),
+      timeoutSec: typeof flags.timeout === "string" ? Number(flags.timeout) : 3600,
+      asJson: Boolean(flags.json),
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function cmdStatus(flags: Record<string, string | boolean>): number {
+  const db = new ArbDatabase();
+  try {
+    db.refreshStaleRunningStates();
+    const projectSlug = flags.all
+      ? undefined
+      : computeProjectSlug(resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd()));
+    const taskId = typeof flags.task === "string" ? flags.task : undefined;
+
+    const attempts = db.listAttempts({ projectSlug, taskId, limit: 30 });
+    const locks = db.db.query("SELECT * FROM worktree_locks").all();
+
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify({ projectSlug, attempts, locks }, null, 2)}\n`);
+      return 0;
+    }
+
+    const lines: string[] = [
+      `${style.boldCyan("arb status")} ${style.dim(`(${projectSlug || "all projects"})`)}`,
+      `  ${style.bold(pad("ATTEMPT_ID", 26))}  ${style.bold(pad("TASK", 14))}  ${style.bold(pad("ROLE", 16))}  ${style.bold(pad("ENGINE:MODEL", 28))}  ${style.bold(pad("MODE", 15))}  ${style.bold(pad("STATUS", 10))}  ${style.bold("VERDICT")}`,
+      `  ${style.dim("-".repeat(120))}`,
+    ];
+
+    for (const a of attempts) {
+      lines.push(
+        `  ${pad(a.attempt_id, 26)}  ${padAnsi(style.bold(a.task_id), 14)}  ${pad(a.role, 16)}  ${padAnsi(colorEngineOrFamily(`${a.engine}:${a.requested_model}`, a.model_family), 28)}  ${padAnsi(colorSandbox(a.permission_mode), 15)}  ${padAnsi(colorStatus(a.status), 10)}  ${colorVerdict(a.verdict)}`,
+      );
+    }
+    if (attempts.length === 0) {
+      lines.push(`  ${style.dim("(no attempts recorded)")}`);
+    }
+
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+function cmdReconcile(flags: Record<string, string | boolean>): number {
+  const db = new ArbDatabase();
+  try {
+    const worktree = flags.all
+      ? undefined
+      : resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+    const res = db.reconcile({
+      worktree,
+      abandonDead: Boolean(flags["abandon-dead"]),
+    });
+
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `[arb] reconcile complete: recovered=${res.recovered.length} abandoned=${res.abandoned.length} still_unknown=${res.stillUnknown.length} still_running=${res.stillRunning.length}\n`,
+      );
+      if (res.stillUnknown.length > 0) {
+        process.stdout.write(
+          `[arb] unknown write attempt(s) remain locked: ${res.stillUnknown.join(", ")} (inspect git status, then pass --abandon-dead to unlock)\n`,
+        );
+      }
+    }
+    return res.stillUnknown.length > 0 ? 1 : 0;
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdGate(flags: Record<string, string | boolean>, passthrough: string[]): Promise<number> {
+  const taskId = typeof flags.task === "string" ? flags.task : "";
+  if (!taskId) {
+    throw new Error(
+      "usage: arb gate --task <id> [-C <dir>] [--report-dir <dir>] [--expect-reports <N>] -- <cmd...>",
+    );
+  }
+  const worktree = resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const reportDir = typeof flags["report-dir"] === "string" ? flags["report-dir"] : undefined;
+  const expectReports =
+    typeof flags["expect-reports"] === "string" ? Number(flags["expect-reports"]) : undefined;
+
+  const db = new ArbDatabase();
+  try {
+    const { gate, summaryLines } = await runHostGate({
+      db,
+      taskId,
+      worktree,
+      commandArgs: passthrough,
+      reportDir,
+      expectReports,
+    });
+
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify({ gate, summaryLines }, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `[arb] gate=${gate.gate_id} status=${gate.status} exit=${gate.exit_code} tree=${gate.tree_hash.slice(0, 12)} fresh_xml=${gate.fresh_reports} stale_xml=${gate.stale_reports} log=${gate.log_path}\n`,
+      );
+      if (gate.error_message) {
+        process.stderr.write(`[arb] gate error: ${gate.error_message}\n`);
+      }
+      for (const ln of summaryLines) {
+        process.stdout.write(`  ${ln}\n`);
+      }
+    }
+
+    return gate.status === "passed" ? 0 : 1;
+  } finally {
+    db.close();
+  }
+}
+
+function cmdAccept(flags: Record<string, string | boolean>): number {
+  const taskId = typeof flags.task === "string" ? flags.task : "";
+  if (!taskId) {
+    throw new Error("usage: arb accept --task <id> [-C <dir>] [--important]");
+  }
+  const worktree = resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const projectSlug = computeProjectSlug(worktree);
+
+  const db = new ArbDatabase();
+  try {
+    const res = db.verifyAndAcceptTask({
+      projectSlug,
+      taskId,
+      worktree,
+      important: Boolean(flags.important),
+    });
+
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify({ status: "accepted", ...res }, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `${style.boldGreen("[arb] ACCEPTED")} task=${style.bold(taskId)} tree=${style.cyan(res.treeHash.slice(0, 12))} cold_review=${res.coldReviewId}${res.crossReviewId ? ` cross_review=${res.crossReviewId}` : ""} gate=${res.gateId}\n`,
+      );
+    }
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+function cmdReject(flags: Record<string, string | boolean>): number {
+  const taskId = typeof flags.task === "string" ? flags.task : "";
+  const subsystem = typeof flags.subsystem === "string" ? flags.subsystem : "";
+  const kind = typeof flags.kind === "string" ? flags.kind : "";
+  const note = typeof flags.note === "string" ? flags.note : "";
+  if (!taskId || !subsystem || !kind || !note) {
+    throw new Error(
+      "usage: arb reject --task <id> [-C <dir>] --subsystem <name> --kind <kind> --note <summary>",
+    );
+  }
+  const worktree = resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const projectSlug = computeProjectSlug(worktree);
+
+  const db = new ArbDatabase();
+  try {
+    const res = db.recordRejection({
+      projectSlug,
+      taskId,
+      worktree,
+      subsystem,
+      kind,
+      note,
+    });
+
+    if (res.stopRuleTriggered) {
+      process.stderr.write(
+        `STOP_RULE_TRIGGERED: hit #${res.hitCount} for (${subsystem}, ${kind}) on project ${projectSlug}. Stop point fixes; enumerate the full Contract Table, run Step 0 design_review at max effort, then clear with 'arb reset-stop --task ${taskId}'.\n`,
+      );
+      return 2;
+    }
+
+    process.stdout.write(
+      `[arb] REJECTED task=${taskId} hit=#${res.hitCount} (${subsystem} / ${kind}): ${note}\n`,
+    );
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+function cmdResetStop(flags: Record<string, string | boolean>): number {
+  const taskId = typeof flags.task === "string" ? flags.task : "";
+  if (!taskId) {
+    throw new Error("usage: arb reset-stop --task <id> [-C <dir>]");
+  }
+  const worktree = resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const projectSlug = computeProjectSlug(worktree);
+  const db = new ArbDatabase();
+  try {
+    db.resetStopRule(projectSlug, taskId);
+    process.stdout.write(`[arb] stop rule cleared for task=${taskId} (marked important=1)\n`);
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+function cmdQuota(flags: Record<string, string | boolean>): number {
+  const snap = fetchAgyQuotaLive();
+  if (flags["refresh-quiet"]) {
+    return 0;
+  }
+  if (flags.json) {
+    process.stdout.write(`${JSON.stringify(snap, null, 2)}\n`);
+    return 0;
+  }
+
+  const lines: string[] = [
+    `${style.boldCyan("Antigravity Quota Status")} ${style.dim(`(fetched ${new Date(snap.fetchedAtMs).toLocaleTimeString()})`)}:`,
+    `  ${style.bold(pad("BUCKET_ID", 15))}  ${style.bold(pad("GROUP", 23))}  ${style.bold(pad("WINDOW", 8))}  ${style.bold(pad("REMAINING", 20))}  ${style.bold(pad("RESET_IN", 12))}  ${style.bold("RESET_AT_LOCAL")}`,
+    `  ${style.dim("-".repeat(106))}`,
+  ];
+
+  for (const b of snap.buckets) {
+    const resetLocal = b.resetTimeIso.startsWith("1970-01-01")
+      ? style.dim("not ticking (100%)")
+      : new Date(b.resetTimeIso).toLocaleString();
+    const famHint = b.id.startsWith("gemini") ? "gemini" : "claude";
+    const resetInStr = formatDurationCompact(b.secondsUntilReset);
+    const coloredResetIn =
+      resetInStr === "ready" ? style.green(resetInStr) : style.yellow(resetInStr);
+
+    lines.push(
+      `  ${padAnsi(colorEngineOrFamily(b.id, famHint), 15)}  ${pad(b.groupName, 23)}  ${pad(b.window, 8)}  ${padAnsi(renderQuotaBar(b.remainingFraction), 20)}  ${padAnsi(coloredResetIn, 12)}  ${resetLocal}`,
+    );
+  }
+
+  process.stdout.write(`${lines.join("\n")}\n`);
+  return 0;
+}
+
+async function cmdHook(positionals: string[], ctx: CliContext): Promise<number> {
+  const hookType = positionals[0];
+  const stdinText = await new Response(Bun.stdin.stream()).text();
+
+  if (hookType === "pre-invocation") {
+    const out = handlePreInvocationHook(stdinText, { skillDir: ctx.skillDir });
+    process.stdout.write(out);
+    return 0;
+  }
+  if (hookType === "stop") {
+    const out = await handleStopHook(stdinText);
+    process.stdout.write(out);
+    return 0;
+  }
+  throw new Error("usage: arb hook <pre-invocation|stop>");
+}
+
+async function cmdHandoff(
+  positionals: string[],
+  flags: Record<string, string | boolean>,
+  passthrough: string[],
+): Promise<number> {
+  const cfg = loadConfig();
+  const targetProfile = positionals[0] || "codex-astra";
+  const preset = cfg.hosts[targetProfile];
+  if (!preset) {
+    throw new ConfigValidationError(
+      `unknown host profile "${targetProfile}" (available: ${Object.keys(cfg.hosts).join(", ")})`,
+    );
+  }
+
+  const worktree = resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const bundle = buildHandoffBundle({ worktree, targetProfile });
+
+  let bin: string;
+  let args: string[];
+  if (preset.cli === "codex") {
+    bin = resolveExecutable("ARB_CODEX_BIN", "codex");
+    args = [
+      "-C",
+      worktree,
+      "-m",
+      preset.model,
+      "-c",
+      `model_reasoning_effort="${preset.effort}"`,
+      ...passthrough,
+      bundle.promptText,
+    ];
+  } else if (preset.cli === "claude") {
+    bin = resolveExecutable("ARB_CLAUDE_BIN", "claude");
+    args = [
+      "--model",
+      preset.model,
+      "--effort",
+      preset.effort,
+      "--add-dir",
+      path.dirname(bundle.handoffPath),
+      ...passthrough,
+      bundle.promptText,
+    ];
+  } else if (preset.cli === "pi") {
+    bin = resolveExecutable("ARB_PI_BIN", "pi");
+    const slashIdx = preset.model.indexOf("/");
+    const modelFlags =
+      slashIdx > 0
+        ? ["--provider", preset.model.slice(0, slashIdx), "--model", preset.model.slice(slashIdx + 1)]
+        : ["--model", preset.model];
+    args = [...modelFlags, "--thinking", preset.effort, ...passthrough, bundle.promptText];
+  } else {
+    bin = resolveExecutable("ARB_AGY_BIN", "agy");
+    const { slug } = parseAgyModelAndEffort(preset.model, preset.effort);
+    args = [
+      "--model",
+      slug,
+      "--add-dir",
+      path.dirname(bundle.handoffPath),
+      "-i",
+      bundle.promptText,
+      ...passthrough,
+    ];
+  }
+
+  if (flags["no-launch"] || flags["print-cmd"] || flags.json) {
+    if (flags.json) {
+      process.stdout.write(
+        `${JSON.stringify({ ...bundle, targetProfile, command: [bin, ...args] }, null, 2)}\n`,
+      );
+    } else {
+      process.stdout.write(`[arb] handoff written: ${bundle.handoffPath}\n`);
+      if (flags["print-cmd"]) {
+        process.stdout.write(`${bin} ${args.map((a) => JSON.stringify(a)).join(" ")}\n`);
+      }
+    }
+    return 0;
+  }
+
+  process.stdout.write(
+    `[arb] handoff written: ${bundle.handoffPath}\n[arb] launching ${targetProfile} (${preset.cli} :: ${preset.model} @ ${preset.effort})...\n`,
+  );
+
+  return await new Promise<number>((resolve, reject) => {
+    const child = spawn(bin, args, {
+      cwd: worktree,
+      env: process.env,
+      stdio: "inherit",
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve(code ?? 0));
+  });
+}
+
+export async function main(argv: string[], ctx: CliContext): Promise<number> {
+  try {
+    if (argv[0] === "_worker") {
+      const attemptId = argv[1];
+      if (!attemptId) throw new Error("_worker requires attempt_id");
+      return await executeWorkerInProcess(attemptId, ctx.skillDir);
+    }
+
+    const { positionals, flags, passthrough } = parseFlags(argv);
+    if (flags["no-color"]) {
+      process.env.ARB_NO_COLOR = "1";
+    } else if (flags.color) {
+      process.env.ARB_FORCE_COLOR = "1";
+    }
+    if (flags.help) {
+      printHelp();
+      return 0;
+    }
+
+    const sub = positionals[0] || "config";
+    const rest = positionals.slice(1);
+
+    switch (sub) {
+      case "config":
+        return cmdConfig(Boolean(flags.json));
+      case "quota":
+        return cmdQuota(flags);
+      case "hook":
+        return await cmdHook(rest, ctx);
+      case "handoff":
+        return await cmdHandoff(rest, flags, passthrough);
+      case "set":
+        return cmdSet(rest, flags);
+      case "host":
+        return await cmdHost(rest, flags, passthrough);
+      case "run":
+        return await cmdRun(rest, flags, ctx);
+      case "review":
+        return await cmdReview(rest, flags, ctx);
+      case "wait":
+        if (rest.length === 0) throw new Error("usage: arb wait <attempt-id...>");
+        return await waitForAttempts({
+          attemptIds: rest,
+          timeoutSec: typeof flags.timeout === "string" ? Number(flags.timeout) : 3600,
+          asJson: Boolean(flags.json),
+        });
+      case "status":
+        return cmdStatus(flags);
+      case "reconcile":
+        return cmdReconcile(flags);
+      case "gate":
+        return await cmdGate(flags, passthrough);
+      case "accept":
+        return cmdAccept(flags);
+      case "reject":
+        return cmdReject(flags);
+      case "reset-stop":
+        return cmdResetStop(flags);
+      default:
+        throw new Error(`unknown subcommand "${sub}" (run 'arb --help')`);
+    }
+  } catch (err: unknown) {
+    if (err instanceof ArbGuardError) {
+      process.stderr.write(`${style.boldRed("[arb]", process.stderr)} ${err.message}\n`);
+      return err.exitCode;
+    }
+    if (err instanceof ConfigValidationError) {
+      process.stderr.write(`${style.boldRed("[arb] CONFIG_ERROR:", process.stderr)} ${err.message}\n`);
+      return 1;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`${style.boldRed("[arb] ERROR:", process.stderr)} ${msg}\n`);
+    return 1;
+  }
+}
