@@ -71,7 +71,13 @@ export function computeTreeHash(worktree: string): string {
 
   try {
     if (fs.existsSync(realIndex)) {
+      // Git rechecks content only for entries not older than the index file.
+      // A fresh copy would trust stale stat data for same-second, same-size
+      // edits, so keep the original time. Stat first: a newer index copied
+      // with an older time is only rechecked more often.
+      const indexStat = fs.statSync(realIndex);
       fs.copyFileSync(realIndex, tmpIndex);
+      fs.utimesSync(tmpIndex, indexStat.atime, indexStat.mtime);
     }
     const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
     const addRes = spawnSync("git", ["-C", real, "add", "-A"], { env, encoding: "utf8" });

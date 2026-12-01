@@ -654,6 +654,29 @@ exec /usr/bin/git "$@"
     checked(["run", "--role", "debug", ...args, "-C", linked], { EXPECT_PROTECTED: JSON.stringify(paths), MOCK_CLAUDE_BEHAVIOR: "probe_ro" });
   }, 15_000);
 
+  test("tree hash sees a same-size edit made in the second its index entry was cached", () => {
+    const file = path.join(repoDir, "app.txt");
+    const index = path.join(repoDir, ".git", "index");
+    const second = (target: string) => Math.floor(fs.statSync(target).mtimeMs / 1000);
+    for (let tries = 0; tries < 5; tries++) {
+      while (Date.now() % 1000 > 200) Bun.sleepSync(10);
+      fs.writeFileSync(file, "v0\n");
+      const cached = second(file);
+      spawnSync("git", ["add", "app.txt"], { cwd: repoDir });
+      const staged = computeTreeHash(repoDir);
+      fs.writeFileSync(file, "v2\n");
+      const edited = computeTreeHash(repoDir);
+      if (second(file) !== cached || second(index) !== cached) continue;
+      // Once the clock leaves that second, Git trusts the cached stat data
+      // unless the snapshot index keeps the real index timestamp.
+      Bun.sleepSync(1100);
+      expect(edited).not.toBe(staged);
+      expect(computeTreeHash(repoDir)).toBe(edited);
+      return;
+    }
+    throw new Error("could not edit app.txt within the second Git cached it");
+  });
+
   test("Claude requires unambiguous model evidence; custom roles round-trip through TOML", () => {
     const args = taskArgs();
     checked(["run", "--role", "adhoc", "--engine", "codex", "--model", "gpt-6.2-astra", ...args]);
