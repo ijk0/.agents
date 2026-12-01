@@ -387,7 +387,7 @@ export function serializeConfigToml(cfg: ArbConfig): string {
     lines.push("");
   }
   for (const [role, route] of Object.entries(cfg.roles)) {
-    lines.push(`[roles.${role}]`);
+    lines.push(`[roles.${JSON.stringify(role)}]`);
     lines.push(`engine = ${JSON.stringify(route.engine)}`);
     lines.push(`model = ${JSON.stringify(route.model)}`);
     lines.push(`effort = ${JSON.stringify(route.effort)}`);

@@ -641,15 +641,18 @@ async function cmdRun(
   if (!useCodexRoute && flags["fallback-codex"] && baseRoute?.engine === "agy") {
     const bucketId = resolveActive5hBucketId(baseRoute.model);
     let snap = readQuotaCache();
-    if (!snap || process.env.ARB_MOCK_QUOTA_JSON || process.env.ARB_MOCK_QUOTA_FILE) {
+    const cachedBucket = snap?.buckets.find(b => b.id === bucketId);
+    const age = snap ? Date.now() - snap.fetchedAtMs : Infinity;
+    if (!cachedBucket || !(age >= 0 && age <= 60_000) || cachedBucket.secondsUntilReset <= 0 ||
+        process.env.ARB_MOCK_QUOTA_JSON || process.env.ARB_MOCK_QUOTA_FILE) {
       try {
         snap = fetchAgyQuotaLive();
       } catch {
-        // Ignore quota fetch errors and proceed normally
+        snap = null;
       }
     }
     const bucket = snap?.buckets.find((b) => b.id === bucketId);
-    if (bucket && bucket.remainingFraction <= 0.01) {
+    if (bucket && bucket.remainingFraction === 0 && bucket.secondsUntilReset > 0) {
       useCodexRoute = true;
       process.stderr.write(
         `[arb] agy bucket ${bucketId} exhausted (${(bucket.remainingFraction * 100).toFixed(1)}%); auto-routing role "${roleName}" to Codex.\n`,
@@ -697,7 +700,7 @@ async function cmdRun(
         ? (flags.sandbox as PermissionMode)
         : flags.write
           ? "workspace-write"
-          : effectiveBase.sandbox,
+          : effectiveBase?.sandbox ?? "read-only",
   };
   const validatedRoute = validateRoleRoute(roleName, candidateRoute);
 

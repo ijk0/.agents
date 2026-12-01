@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { ensureArbDirs, getArbHome } from "./config.ts";
@@ -12,48 +11,6 @@ export interface HandoffBundle {
   conversationId: string | null;
   transcriptPath: string | null;
   promptText: string;
-}
-
-function findTranscriptFromBrainScan(worktreeReal: string): {
-  conversationId: string;
-  transcriptPath: string;
-} | null {
-  const brainDir =
-    process.env.ARB_AGY_BRAIN_DIR ||
-    path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
-  if (!fs.existsSync(brainDir)) return null;
-
-  const candidates: { conversationId: string; transcriptPath: string; mtimeMs: number }[] = [];
-  for (const name of fs.readdirSync(brainDir)) {
-    const tp = path.join(brainDir, name, ".system_generated", "logs", "transcript.jsonl");
-    if (fs.existsSync(tp)) {
-      const st = fs.statSync(tp);
-      candidates.push({ conversationId: name, transcriptPath: tp, mtimeMs: st.mtimeMs });
-    }
-  }
-
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-  // First prefer the newest transcript that references this worktree path
-  for (const c of candidates.slice(0, 15)) {
-    try {
-      const raw = fs.readFileSync(c.transcriptPath, "utf8");
-      if (raw.includes(worktreeReal)) {
-        return { conversationId: c.conversationId, transcriptPath: c.transcriptPath };
-      }
-    } catch {
-      // Ignore unreadable transcript
-    }
-  }
-
-  // Fallback to most recently active transcript overall
-  if (candidates.length > 0) {
-    return {
-      conversationId: candidates[0]!.conversationId,
-      transcriptPath: candidates[0]!.transcriptPath,
-    };
-  }
-  return null;
 }
 
 function cleanUserContent(raw: string): string {
@@ -124,7 +81,7 @@ export function buildHandoffBundle(opts: {
   const realWorktree = resolveWorktree(opts.worktree);
   const projectSlug = computeProjectSlug(realWorktree);
 
-  // 1. Locate latest agy session for this worktree (index first, then brain scan)
+  // The hook records authoritative workspace membership. Transcript prose does not.
   let conversationId: string | null = null;
   let transcriptPath: string | null = null;
 
@@ -132,21 +89,15 @@ export function buildHandoffBundle(opts: {
   if (fs.existsSync(indexPath)) {
     try {
       const idx = JSON.parse(fs.readFileSync(indexPath, "utf8")) as Record<string, AgySessionRef>;
-      const hit = idx[realWorktree] || idx.__latest__;
-      if (hit && hit.transcriptPath && fs.existsSync(hit.transcriptPath)) {
+      const hit = Object.values(idx).filter(ref => ref.workspacePaths?.some(ws =>
+        fs.existsSync(ws) && resolveWorktree(ws) === realWorktree) && fs.existsSync(ref.transcriptPath))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      if (hit) {
         conversationId = hit.conversationId;
         transcriptPath = hit.transcriptPath;
       }
     } catch {
       // Ignore corrupt index
-    }
-  }
-
-  if (!transcriptPath) {
-    const scanned = findTranscriptFromBrainScan(realWorktree);
-    if (scanned) {
-      conversationId = scanned.conversationId;
-      transcriptPath = scanned.transcriptPath;
     }
   }
 

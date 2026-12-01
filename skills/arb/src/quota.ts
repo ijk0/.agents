@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { ensureArbDirs, getArbHome } from "./config.ts";
+import { resolveWorktree } from "./tree.ts";
 import { resolveExecutable } from "./engines/types.ts";
 
 export interface AgyQuotaBucket {
@@ -119,6 +120,7 @@ export function fetchAgyQuotaLive(arbHome = getArbHome()): AgyQuotaSnapshot {
   const res = spawnSync(agyBin, ["-p", "/usage", "--output-format", "json"], {
     encoding: "utf8",
     timeout: 25_000,
+    env: { ...process.env, ARB_AGY_WORKER: "1" },
   });
 
   if (res.status !== 0 && !res.stdout?.trim()) {
@@ -205,7 +207,7 @@ export function recordAgySessionMetadata(
   store.__latest__ = entry;
   for (const ws of wsList) {
     try {
-      store[fs.realpathSync(ws)] = entry;
+      store[resolveWorktree(ws)] = entry;
     } catch {
       store[path.resolve(ws)] = entry;
     }
@@ -228,6 +230,7 @@ export function handlePreInvocationHook(
   stdinText: string,
   opts: { skillDir: string; arbHome?: string; softThreshold?: number },
 ): string {
+  if (process.env.ARB_AGY_WORKER === "1") return "{}\n";
   const arbHome = opts.arbHome || getArbHome();
   const softThreshold = opts.softThreshold ?? 0.04;
   let payload: Record<string, unknown> = {};
@@ -295,6 +298,7 @@ export async function handleStopHook(
   stdinText: string,
   opts?: { arbHome?: string; pollIntervalMs?: number; maxWaitSec?: number },
 ): Promise<string> {
+  if (process.env.ARB_AGY_WORKER === "1") return "{}\n";
   const arbHome = opts?.arbHome || getArbHome();
   const maxWaitSec = opts?.maxWaitSec ?? 18_600; // 5h 10m ceiling
   const tickMs = opts?.pollIntervalMs ?? 5_000;
