@@ -84,13 +84,14 @@ ${h("Usage:")}
 
   ${c("arb run")} --role <role> --brief <file.md> [--task <id>] [-C <dir>] [--codex | --fallback-codex]
           [--engine <codex|claude|agy|pi>] [--model <id>] [--effort <tier>]
-          [--resume <attempt-id> | --fork <attempt-id>] [--important] [--detach] [--json]
+          [--resume <attempt-id> | --fork <attempt-id>] [--live] [--important] [--detach] [--json]
 
   ${c("arb review")} --brief <impl-brief.md> [--task <id>] [-C <dir>]
              [--reply <reply.md>] [--scope <text>] [--base <git-rev>]
              [--extra-file <file.md>] [--important | --three-way] [--impl-family <family>]
              [--cross-model <engine:model[@effort]>] [--no-launch] [--detach] [--json]
 
+  ${c("arb cancel")} <attempt-id> [--json]
   ${c("arb wait")} <attempt-id...> [--timeout <sec>] [--json]
   ${c("arb status")} [--task <id>] [-C <dir>] [--all] [--json]
   ${c("arb reconcile")} [-C <dir>] [--all] [--abandon-dead] [--json]
@@ -139,6 +140,7 @@ function parseFlags(argv: string[]): {
       const booleanFlags = new Set([
         "json",
         "detach",
+        "live",
         "foreground",
         "important",
         "three-way",
@@ -392,7 +394,14 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
     if (!attempt) {
       throw new Error(`attempt not found: ${attemptId}`);
     }
-    db.bindAttemptPid(attemptId, process.pid);
+    if (!db.bindAttemptPid(attemptId, process.pid)) return 1;
+    if (!attempt.live_read) {
+      // Hash after the ledger reservation and before giving the engine any work.
+      const start = computeTreeHash(attempt.worktree);
+      const ready = db.db.query("UPDATE attempts SET start_tree_hash=? WHERE attempt_id=? AND status='running' AND cancel_requested=0")
+        .run(start, attemptId);
+      if (!ready.changes) return 1;
+    }
 
     let resumeSessionId: string | undefined;
     let forkSessionId: string | undefined;
@@ -415,7 +424,7 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       briefsRootDir: paths.briefsRoot,
       logsDir: paths.logsDir,
       piSessionsDir: paths.piSessionsDir,
-      worktree: attempt.worktree,
+      worktree: attempt.run_dir ?? attempt.worktree,
       briefPath: attempt.brief_path,
       resultPath: attempt.result_path,
       model: attempt.requested_model,
@@ -423,6 +432,8 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       permissionMode: attempt.permission_mode,
       resumeSessionId,
       forkSessionId,
+      parentAttemptId: attempt.resume_from ?? attempt.fork_from ?? undefined,
+      onSpawn: (pid: number) => db.bindEnginePid(attemptId, pid),
       onSession: (sid: string, obsModel?: string | null) => {
         db.updateAttemptSession(attempt.attempt_id, sid, obsModel);
       },
@@ -439,7 +450,7 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       res = await runPiEngine(engineCtx);
     }
 
-    const endTreeHash = computeTreeHash(attempt.worktree);
+    const endTreeHash = attempt.live_read ? "" : computeTreeHash(attempt.worktree);
     const finalized = db.finalizeAttempt({
       attemptId: attempt.attempt_id,
       exitCode: res.exitCode,
@@ -492,6 +503,8 @@ function launchAttempt(opts: {
   resumeFrom?: string;
   forkFrom?: string;
   important?: boolean;
+  reviewRound?: string;
+  liveRead?: boolean;
 }): AttemptRecord {
   const realWorktree = resolveWorktree(opts.worktree);
   const projectSlug = computeProjectSlug(realWorktree);
@@ -501,7 +514,6 @@ function launchAttempt(opts: {
     throw new ArbGuardError("MISSING_BRIEF", `brief file missing or empty: ${artifacts.briefPath}`);
   }
 
-  const startTreeHash = computeTreeHash(realWorktree);
   const attempt = opts.db.createAttempt({
     taskId: opts.taskId,
     projectSlug,
@@ -516,8 +528,10 @@ function launchAttempt(opts: {
     briefPath: artifacts.briefPath,
     resultPath: artifacts.resultPath,
     replyPath: artifacts.replyPath,
-    startTreeHash,
+    liveRead: opts.liveRead,
     important: opts.important,
+    runDir: fs.realpathSync(opts.worktree),
+    reviewRound: opts.reviewRound,
   });
 
   // Remove any previous run's .reply.md so its existence means THIS run produced a reply
@@ -597,8 +611,7 @@ async function waitForAttempts(opts: {
         }
 
         if (refreshed.every((r) => r.status === "completed")) return 0;
-        if (refreshed.some((r) => r.exit_code === 3)) return 3;
-        return 1;
+        return refreshed.find(r => r.status !== "completed")?.exit_code || 1;
       }
 
       if (Date.now() >= deadline) {
@@ -704,7 +717,7 @@ async function cmdRun(
   };
   const validatedRoute = validateRoleRoute(roleName, candidateRoute);
 
-  const worktree = resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const worktree = fs.realpathSync(typeof flags.C === "string" ? flags.C : process.cwd());
   const taskId = typeof flags.task === "string" ? flags.task : inferTaskIdFromBrief(briefArg);
   const resumeFrom = typeof flags.resume === "string" ? flags.resume : undefined;
   const forkFrom = typeof flags.fork === "string" ? flags.fork : undefined;
@@ -719,6 +732,7 @@ async function cmdRun(
       worktree,
       roleName,
       route: validatedRoute,
+      liveRead: Boolean(flags.live),
       briefPath: briefArg,
       resumeFrom,
       forkFrom,
@@ -764,11 +778,13 @@ async function cmdReview(
       "usage: arb review --brief <impl-brief.md> [--task <id>] [-C <dir>] [--important]",
     );
   }
+  if (flags.live) throw new ArbGuardError("INVALID_LIVE_READ", "acceptance reviews require a stable worktree");
   if (flags.write) {
     throw new ArbGuardError("READONLY_REQUIRED", "arb review is strictly read-only; --write refused");
   }
 
-  const worktree = resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const runDir = fs.realpathSync(typeof flags.C === "string" ? flags.C : process.cwd());
+  const worktree = resolveWorktree(runDir);
   const projectSlug = computeProjectSlug(worktree);
   const taskId = typeof flags.task === "string" ? flags.task : inferTaskIdFromBrief(implBrief);
   const implArtifacts = deriveArtifactPaths(implBrief);
@@ -782,74 +798,79 @@ async function cmdReview(
         ? `commits and working-tree diff since ${baseRev} (\`git diff ${baseRev}\` + untracked files)`
         : "uncommitted working-tree changes (`git diff` + untracked files)";
   const extraFilePath = typeof flags["extra-file"] === "string" ? flags["extra-file"] : undefined;
-  const isThreeWay = Boolean(flags["three-way"]);
-  const isImportant = Boolean(flags.important || isThreeWay);
-
-  // Build cold_review brief
-  const coldBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "review");
-  buildReviewBrief({
-    skillDir: ctx.skillDir,
-    implBriefPath: implArtifacts.briefPath,
-    replyPath,
-    scope,
-    extraFilePath,
-    outPath: coldBriefPath,
-    legLabel: "cold_review",
-  });
-
-  const coldBase = cfg.roles.cold_review!;
-  const coldRoute = validateRoleRoute("cold_review", {
-    ...coldBase,
-    effort:
-      typeof flags.effort === "string"
-        ? flags.effort
-        : isImportant && coldBase.engine === "codex"
-          ? "max"
-          : coldBase.effort,
-    sandbox: "read-only",
-  });
-
-  let crossRoleName: "cross_review" | "cross_review_alt" | null = null;
-  let crossRoute: RoleRoute | null = null;
-  let crossBriefPath: string | null = null;
-
-  let thirdRoleName: "cross_review_alt" | null = null;
-  let thirdRoute: RoleRoute | null = null;
-  let thirdBriefPath: string | null = null;
-
   const db = new ArbDatabase();
   try {
+    const task = db.getTask(projectSlug, taskId);
+    const writer = task?.latest_write_attempt_id ? db.getAttempt(task.latest_write_attempt_id) : null;
+    if (writer && writer.brief_path !== implArtifacts.briefPath) {
+      throw new ArbGuardError("BRIEF_MISMATCH", `latest implementation used ${writer.brief_path}`);
+    }
+    const isThreeWay = Boolean(flags["three-way"] || task?.required_reviews === 3);
+    const isImportant = Boolean(flags.important || task?.important || isThreeWay);
+
+    // Build cold_review brief
+    const coldBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "review");
+    buildReviewBrief({
+      skillDir: ctx.skillDir,
+      implBriefPath: implArtifacts.briefPath,
+      replyPath,
+      scope,
+      extraFilePath,
+      outPath: coldBriefPath,
+      legLabel: "cold_review",
+    });
+
+    const coldBase = cfg.roles.cold_review!;
+    const coldRoute = validateRoleRoute("cold_review", {
+      ...coldBase,
+      effort:
+        typeof flags.effort === "string"
+          ? flags.effort
+          : isImportant && coldBase.engine === "codex"
+            ? "max"
+            : coldBase.effort,
+      sandbox: "read-only",
+    });
+
+    let crossRoleName: "cross_review" | "cross_review_alt" | null = null;
+    let crossRoute: RoleRoute | null = null;
+    let crossBriefPath: string | null = null;
+
+    let thirdRoleName: "cross_review" | "cross_review_alt" | null = null;
+    let thirdRoute: RoleRoute | null = null;
+    let thirdBriefPath: string | null = null;
+
     if (isImportant) {
       const explicitImplFam =
         typeof flags["impl-family"] === "string"
           ? (flags["impl-family"] as ModelFamily)
           : undefined;
-      const taskRow = db.getTask(projectSlug, taskId);
-      const implFamily: ModelFamily = explicitImplFam || taskRow?.latest_impl_family || "gpt";
-
+      const writers = db.writerFamilies(projectSlug, taskId);
+      if (explicitImplFam) {
+        if (!["gpt", "claude", "gemini", "deepseek"].includes(explicitImplFam)) {
+          throw new ConfigValidationError(`unknown implementer family "${explicitImplFam}"`);
+        }
+        writers.add(explicitImplFam);
+      }
+      if (writers.has("other")) {
+        throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "an unidentified writer may still contribute to this tree");
+      }
+      if (!writers.size) {
+        throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "important review requires identified writers (use --impl-family for external work)");
+      }
+      const eligible = (model: string) => {
+        const family = classifyModelFamily(model);
+        return family !== "other" && !writers.has(family);
+      };
       if (typeof flags["cross-model"] === "string") {
-        const parsedCross = validateRoleRoute(
-          "cross_review",
-          parseRouteShorthand(flags["cross-model"], "read-only"),
-        );
-        db.assertCrossFamilyOrthogonal(implFamily, parsedCross.model);
         crossRoleName = "cross_review";
-        crossRoute = parsedCross;
+        crossRoute = validateRoleRoute(crossRoleName, parseRouteShorthand(flags["cross-model"], "read-only"));
       } else {
-        const primaryCross = cfg.roles.cross_review!;
-        const altCross = cfg.roles.cross_review_alt!;
-        const selected = db.selectCrossReviewRole({
-          projectSlug,
-          taskId,
-          explicitImplFamily: implFamily,
-          crossFamily: classifyModelFamily(primaryCross.model),
-          altFamily: classifyModelFamily(altCross.model),
-        });
-        crossRoleName = selected.chosenRole;
-        crossRoute = validateRoleRoute(crossRoleName, {
-          ...cfg.roles[crossRoleName]!,
-          sandbox: "read-only",
-        });
+        crossRoleName = eligible(cfg.roles.cross_review!.model) ? "cross_review" : "cross_review_alt";
+        crossRoute = validateRoleRoute(crossRoleName, { ...cfg.roles[crossRoleName]!, sandbox: "read-only" });
+      }
+      if (!eligible(crossRoute.model)) {
+        throw new ArbGuardError("SELF_FAMILY_REVIEW_FORBIDDEN", `cross-review family must be independent of ${[...writers].join(", ")}`);
       }
 
       crossBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "cross-review");
@@ -864,20 +885,20 @@ async function cmdReview(
       });
 
       if (isThreeWay) {
-        const altCandidate = validateRoleRoute("cross_review_alt", {
-          ...cfg.roles.cross_review_alt!,
+        thirdRoleName = crossRoleName === "cross_review" ? "cross_review_alt" : "cross_review";
+        const altCandidate = validateRoleRoute(thirdRoleName, {
+          ...cfg.roles[thirdRoleName]!,
           sandbox: "read-only",
         });
         const coldFam = classifyModelFamily(coldRoute.model);
         const crossFam = classifyModelFamily(crossRoute.model);
         const thirdFam = classifyModelFamily(altCandidate.model);
-        if (thirdFam === coldFam || thirdFam === crossFam) {
+        if ([coldFam, crossFam, thirdFam].includes("other") || new Set([coldFam, crossFam, thirdFam]).size !== 3) {
           throw new ArbGuardError(
             "SELF_FAMILY_REVIEW_FORBIDDEN",
             `--three-way requires 3 distinct model families, got cold=${coldFam}, cross=${crossFam}, third=${thirdFam}`,
           );
         }
-        thirdRoleName = "cross_review_alt";
         thirdRoute = altCandidate;
         thirdBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "third-review");
         buildReviewBrief({
@@ -906,13 +927,18 @@ async function cmdReview(
       return 0;
     }
 
+    const reviewRound = db.beginReview({
+      projectSlug, taskId, worktree, required: isThreeWay ? 3 : isImportant ? 2 : 1,
+      writerId: task?.latest_write_attempt_id ?? null,
+    });
     const launched: AttemptRecord[] = [];
     launched.push(
       launchAttempt({
         db,
         skillDir: ctx.skillDir,
         taskId,
-        worktree,
+        worktree: runDir,
+        reviewRound,
         roleName: "cold_review",
         route: coldRoute,
         briefPath: coldBriefPath,
@@ -926,7 +952,8 @@ async function cmdReview(
           db,
           skillDir: ctx.skillDir,
           taskId,
-          worktree,
+          worktree: runDir,
+          reviewRound,
           roleName: crossRoleName,
           route: crossRoute,
           briefPath: crossBriefPath,
@@ -941,7 +968,8 @@ async function cmdReview(
           db,
           skillDir: ctx.skillDir,
           taskId,
-          worktree,
+          worktree: runDir,
+          reviewRound,
           roleName: thirdRoleName,
           route: thirdRoute,
           briefPath: thirdBriefPath,
@@ -1048,7 +1076,7 @@ async function cmdGate(flags: Record<string, string | boolean>, passthrough: str
       "usage: arb gate --task <id> [-C <dir>] [--report-dir <dir>] [--expect-reports <N>] -- <cmd...>",
     );
   }
-  const worktree = resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const worktree = fs.realpathSync(typeof flags.C === "string" ? flags.C : process.cwd());
   const reportDir = typeof flags["report-dir"] === "string" ? flags["report-dir"] : undefined;
   const expectReports =
     typeof flags["expect-reports"] === "string" ? Number(flags["expect-reports"]) : undefined;
@@ -1355,6 +1383,15 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
         return await cmdRun(rest, flags, ctx);
       case "review":
         return await cmdReview(rest, flags, ctx);
+      case "cancel": {
+        if (rest.length !== 1) throw new Error("usage: arb cancel <attempt-id>");
+        const db = new ArbDatabase();
+        try {
+          const attempt = await db.cancel(rest[0]!);
+          process.stdout.write(flags.json ? JSON.stringify(attempt) + "\n" : `[arb] ${attempt.attempt_id} ${attempt.status}\n`);
+          return attempt.status === "cancelled" ? 0 : 1;
+        } finally { db.close(); }
+      }
       case "wait":
         if (rest.length === 0) throw new Error("usage: arb wait <attempt-id...>");
         return await waitForAttempts({

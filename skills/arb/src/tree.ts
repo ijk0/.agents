@@ -9,7 +9,9 @@ export function resolveWorktree(dir?: string): string {
   if (!fs.existsSync(target)) {
     throw new Error(`worktree does not exist: ${target}`);
   }
-  return fs.realpathSync(target);
+  const real = fs.realpathSync(target);
+  const top = spawnSync("git", ["-C", real, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
+  return top.status === 0 ? fs.realpathSync(top.stdout.trimEnd()) : real;
 }
 
 export function computeProjectSlug(worktree: string): string {
@@ -74,11 +76,11 @@ export function computeTreeHash(worktree: string): string {
     const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
     const addRes = spawnSync("git", ["-C", real, "add", "-A"], { env, encoding: "utf8" });
     if (addRes.status !== 0) {
-      return hashDirectoryFallback(real);
+      throw new Error(`cannot snapshot worktree: ${addRes.stderr.trim()}`);
     }
     const treeRes = spawnSync("git", ["-C", real, "write-tree"], { env, encoding: "utf8" });
     if (treeRes.status !== 0) {
-      return hashDirectoryFallback(real);
+      throw new Error(`cannot write snapshot tree: ${treeRes.stderr.trim()}`);
     }
     const headRes = spawnSync("git", ["-C", real, "rev-parse", "--verify", "HEAD"], {
       encoding: "utf8",

@@ -1,8 +1,25 @@
+import { Database } from "bun:sqlite";
+import { parseReviewVerdict } from "../src/brief.ts";
+import { ArbDatabase } from "../src/db.ts";
+import { computeTreeHash, computeProjectSlug, resolveWorktree } from "../src/tree.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+
+const writerProbe = `
+if (process.env.PROBE_WRITER) {
+  fs.writeFileSync("writer-output.txt", "ok");
+  for (const file of JSON.parse(process.env.EXPECT_PROTECTED)) {
+    try { fs.closeSync(fs.openSync(file, "a")); } catch (err) {
+      if (["EPERM", "EACCES"].includes(err.code)) continue;
+      throw err;
+    }
+    throw new Error("writer opened protected fixture: " + file);
+  }
+}
+`;
 
 const SKILL_DIR = path.resolve(import.meta.dir, "..");
 const ARB_BIN = path.join(SKILL_DIR, "bin", "arb");
@@ -18,6 +35,8 @@ function runArb(args: string[], extraEnv?: Record<string, string>) {
     env: {
       ...process.env,
       ARB_HOME: arbHome,
+      CODEX_HOME: path.join(tempRoot, "codex"),
+      NO_COLOR: "",
       ARB_CODEX_BIN: path.join(mockBinDir, "mock-codex"),
       ARB_CLAUDE_BIN: path.join(mockBinDir, "mock-claude"),
       ARB_AGY_BIN: path.join(mockBinDir, "mock-agy"),
@@ -27,6 +46,19 @@ function runArb(args: string[], extraEnv?: Record<string, string>) {
     },
     encoding: "utf8",
   });
+}
+
+function taskArgs(id = "audit") {
+  const brief = path.join(arbHome, "briefs", "project", id + ".md");
+  fs.mkdirSync(path.dirname(brief), { recursive: true });
+  fs.writeFileSync(brief, "# Regression case\nRead the test fixture.");
+  return ["--task", id, "--brief", brief, "-C", repoDir];
+}
+
+function checked(args: string[], env?: Record<string, string>) {
+  const result = runArb(args, env);
+  expect(result.status, result.stderr || result.stdout).toBe(0);
+  return result;
 }
 
 function writeExecutable(filePath: string, content: string) {
@@ -65,12 +97,23 @@ beforeEach(() => {
     path.join(mockBinDir, "mock-codex"),
     `#!/usr/bin/env bun
 import fs from "node:fs";
+import path from "node:path";
 const args = process.argv.slice(2);
 const outIdx = args.indexOf("-o");
 const outFile = outIdx >= 0 ? args[outIdx + 1] : "";
 const modelIdx = args.indexOf("-m");
 const requestedModel = modelIdx >= 0 ? args[modelIdx + 1] : "gpt-6.2-sol";
 const mode = process.env.MOCK_CODEX_BEHAVIOR || "ok";
+if (mode === "dirty_cancel") {
+  fs.writeFileSync("app.txt", "partial-write");
+  await Bun.sleep(60_000);
+}
+if (mode === "detached_child") {
+  const child = Bun.spawn(["/bin/sleep", "50"], { detached: true, stdout: "ignore", stderr: "ignore" });
+  fs.writeFileSync(process.env.MEMBER_PID_FILE, String(child.pid));
+  await Bun.sleep(60_000);
+}
+if (mode === "wait_for_cancel") await Bun.sleep(60_000);
 
 if (mode === "sleep") {
   await Bun.sleep(600);
@@ -79,12 +122,19 @@ if (mode === "write_file") {
   fs.writeFileSync("app.txt", "v2-implemented\\n", "utf8");
 }
 const reportedModel = process.env.MOCK_OBSERVED_MODEL || requestedModel;
-const sessionId = args[1] === "resume" ? args[args.length - 2] : "codex-sess-1234";
-console.log(JSON.stringify({ type: "thread.started", thread_id: sessionId, model: reportedModel }));
+const sessionId = args[1] === "resume" ? args[args.length - 2] : "mock-" + process.pid;
+console.log(JSON.stringify({ type: "thread.started", thread_id: sessionId }));
+const dir = path.join(process.env.CODEX_HOME, "sessions", "2026", "11", "27");
+fs.mkdirSync(dir, { recursive: true });
+const log = path.join(dir, "rollout-mock-" + sessionId + ".jsonl");
+if (!fs.existsSync(log)) fs.writeFileSync(log, JSON.stringify({type: "session_meta", payload: {padding:"x".repeat(30000)}}) + "\\n");
+if (mode !== "missing_model") fs.appendFileSync(log, JSON.stringify({type: "turn_context", timestamp: new Date().toISOString(), payload: {model: reportedModel}}) + "\\n");
+if (args[1] === "resume" && !args.includes('sandbox_mode="' + process.env.EXPECT_SANDBOX + '"')) process.exit(9);
+
 
 const reply = mode === "empty"
   ? ""
-  : (process.env.MOCK_REPLY || "- **Verdict**: ACCEPT\\nNo findings.");
+  : (process.env.MOCK_REPLY || "ARB-VERDICT: ACCEPT\\nNo findings.");
 if (outFile && mode !== "empty") {
   fs.writeFileSync(outFile, reply + "\\n", "utf8");
 }
@@ -131,15 +181,27 @@ if (mode === "probe_ro") {
 
 const isFork = args.includes("--fork-session");
 const sessId = isFork ? "claude-forked-sess-888" : "claude-sess-555";
+if (process.env.EXPECT_PROTECTED) {
+  if (process.env.PROBE_WRITER) fs.writeFileSync("writer-output.txt", "ok");
+  for (const file of JSON.parse(process.env.EXPECT_PROTECTED)) {
+    try { fs.closeSync(fs.openSync(file, "a")); } catch (err) {
+      if (["EPERM", "EACCES"].includes(err.code)) continue;
+      throw err;
+    }
+    throw new Error("unprotected fixture: " + file);
+  }
+}
 const canonical = process.env.MOCK_CLAUDE_OBSERVED || (model === "sonnet" ? "claude-sonnet-5-5" : model);
-const reply = process.env.MOCK_REPLY || "- **Verdict**: ACCEPT\\nOfficial Sonnet 5.5 max review clean.";
+const reply = process.env.MOCK_REPLY || "ARB-VERDICT: ACCEPT\\nOfficial Sonnet 5.5 max review clean.";
 console.log(JSON.stringify({
   type: "result",
   subtype: "success",
   is_error: false,
   session_id: sessId,
   result: reply,
+  model: process.env.EXPLICIT_CLAUDE_MODEL,
   modelUsage: {
+    ...(process.env.EXTRA_CLAUDE_USAGE ? {"claude-haiku-4": {}} : {}),
     [canonical]: { canonicalModel: canonical, provider: "firstParty" }
   }
 }));
@@ -158,6 +220,7 @@ const slug = modelIdx >= 0 ? args[modelIdx + 1] : "claude-sonnet-5-5-high";
 const logIdx = args.indexOf("--log-file");
 const logFile = logIdx >= 0 ? args[logIdx + 1] : "";
 const mode = process.env.MOCK_AGY_BEHAVIOR || "ok";
+${writerProbe}
 
 if (logFile) {
   const label = process.env.MOCK_AGY_LABEL || slug;
@@ -181,7 +244,8 @@ if (mode === "probe_ro") {
   }
 }
 
-const reply = mode === "empty" ? "" : (process.env.MOCK_REPLY || "- **Verdict**: ACCEPT\\nNo findings.");
+if (process.env.CHECK_AGY_PROMPT && (!args.some(a => a.includes(process.env.CHECK_AGY_PROMPT)) || args.some(a => a.includes("UNIQUE_BRIEF_BODY")) || process.env.ARB_AGY_WORKER !== "1")) process.exit(9);
+const reply = mode === "empty" ? "" : (process.env.MOCK_AGY_REPLY || process.env.MOCK_REPLY || "ARB-VERDICT: ACCEPT\\nNo findings.");
 console.log(JSON.stringify({
   conversation_id: "agy-conv-999",
   status: "SUCCESS",
@@ -199,6 +263,7 @@ console.log(JSON.stringify({
 import fs from "node:fs";
 import path from "node:path";
 const agentDir = process.env.PI_CODING_AGENT_DIR || "";
+${writerProbe}
 // Simulate @earendil-works/pi-coding-agent immediate trust.json.lock mkdirSync
 if (agentDir) {
   const lockDir = path.join(agentDir, "trust.json.lock");
@@ -228,12 +293,13 @@ if (process.env.MOCK_PI_BEHAVIOR === "probe_ro") {
 }
 
 const args = process.argv.slice(2);
+if (process.env.CHECK_PI_STDIN && (!fs.readFileSync(0, "utf8").includes("UNIQUE_BRIEF_BODY") || args.some(a => a.includes("UNIQUE_BRIEF_BODY")))) process.exit(9);
 const pIdx = args.indexOf("--provider");
 const mIdx = args.indexOf("--model");
 const prov = pIdx >= 0 ? args[pIdx + 1] : "";
 const rawM = mIdx >= 0 ? args[mIdx + 1] : "deepseek-flash";
 const model = prov && !rawM.includes("/") ? \`\${prov}/\${rawM}\` : rawM;
-const reply = process.env.MOCK_REPLY || "- **Verdict**: ACCEPT\\nExploratory check clean.";
+const reply = process.env.MOCK_REPLY || "ARB-VERDICT: ACCEPT\\nExploratory check clean.";
 console.log(JSON.stringify({ type: "session", id: "pi-sess-777" }));
 console.log(JSON.stringify({
   type: "agent_end",
@@ -249,6 +315,384 @@ afterEach(() => {
   } catch {
     // Ignore cleanup errors
   }
+});
+
+describe("arb adjudication and worker lifecycle", () => {
+  test("only a single explicit verdict can approve a review", () => {
+    for (const line of ["**Verdict:** **ACCEPT-WITH-FIXES**", "- **Verdict**: `ACCEPT-WITH-FIXES`"]) {
+      expect(parseReviewVerdict(line + "\nNo blockers found")).toBe("ACCEPT-WITH-FIXES");
+    }
+    expect(parseReviewVerdict("**Verdict:** Reject\nNo blockers found")).toBe("REJECT");
+    for (const text of ["No blockers found.", "Verdict: ACCEPT | REJECT",
+      "Verdict: ACCEPT\nVerdict: REJECT", "Example\n```md\nVerdict: ACCEPT\n```", "> Verdict: ACCEPT"]) {
+      expect(parseReviewVerdict(text)).toBe("INVALID_FORMAT");
+    }
+    for (const text of ["## Verdict\n**ACCEPT**", "Verdict: ACCEPT.", "Verdict: `ACCEPT` (no blockers)",
+      "## Verdict\n\nACCEPT", "Verdict: ACCEPT\nVerdict rationale: clean"]) {
+      expect(parseReviewVerdict(text)).toBe("ACCEPT");
+      expect(parseReviewVerdict(text, true)).toBe("INVALID_FORMAT");
+    }
+    expect(parseReviewVerdict("Verdict rationale: good\nARB-VERDICT: ACCEPT", true)).toBe("ACCEPT");
+    expect(parseReviewVerdict("ARB-VERDICT: ACCEPT\nARB-VERDICT: REJECT", true)).toBe("INVALID_FORMAT");
+    expect(parseReviewVerdict("```\nARB-VERDICT: ACCEPT\n```", true)).toBe("INVALID_FORMAT");
+  });
+
+  test("gate preserves argv and cwd and records both snapshots", () => {
+    const sub = path.join(repoDir, "with spaces");
+    fs.mkdirSync(sub);
+    const args = ["gate", "-C", sub, "--task", "argv", "--json", "--"];
+    const failure = runArb([...args, "sh", "-c", "exit 3"]);
+    expect(failure.status).toBe(1);
+    expect(JSON.parse(failure.stdout).gate.exit_code).toBe(3);
+    const ok = checked([...args, "sh", "-c", 'test "$PWD" = "$1" && test "$2" = "literal *"', "probe", fs.realpathSync(sub), "literal *"]);
+    expect(JSON.parse(ok.stdout).gate.worktree).toBe(fs.realpathSync(repoDir));
+    const drift = runArb([...args, "sh", "-c", "echo new > ../app.txt"]);
+    const gate = JSON.parse(drift.stdout).gate;
+    expect(drift.status).toBe(1);
+    expect(gate.error_message).toContain("TREE_HASH_DRIFT");
+    expect(gate.start_tree_hash).not.toBe(gate.tree_hash);
+    const missing = runArb([...args, "no-such-arb-test-program"]);
+    expect(JSON.parse(missing.stdout).gate.status).toBe("failed");
+  });
+
+  test("latest review, latest gate, current writer and task state all control acceptance", () => {
+    const args = taskArgs();
+    const accept = () => runArb(["accept", ...args]);
+    const gate = (cmd: string) => runArb(["gate", ...args, "--", cmd]);
+    checked(["run", "--role", "cold_review", ...args]);
+    expect(gate("true").status).toBe(0);
+    expect(accept().stderr).toContain("MISSING_IMPLEMENTATION");
+    checked(["run", "--role", "implement", ...args]);
+    checked(["review", ...args]);
+    expect(accept().stderr).toContain("MISSING_FRESH_GATE");
+    expect(gate("true").status).toBe(0);
+    expect(accept().status).toBe(0);
+
+    checked(["review", ...args], { MOCK_REPLY: "No blockers found\nARB-VERDICT: REJECT" });
+    expect(accept().stderr).toContain("REVIEW_NOT_ACCEPTED");
+    checked(["review", ...args]);
+    expect(gate("false").status).toBe(1);
+    expect(accept().stderr).toContain("MISSING_FRESH_GATE");
+    expect(gate("true").status).toBe(0);
+    expect(accept().status).toBe(0);
+    const reject = ["reject", ...args, "--subsystem", "gate", "--kind", "drift", "--note", "regression"];
+    checked(reject);
+    expect(accept().stderr).toContain("TASK_REJECTED");
+    expect(runArb(reject).status).toBe(2);
+    expect(accept().stderr).toContain("TASK_REJECTED");
+    checked(["reset-stop", ...args]);
+    expect(accept().stderr).toContain("MISSING_IMPLEMENTATION");
+    checked(["run", "--role", "implement", ...args]);
+    checked(["review", ...args]);
+    expect(accept().stderr).toContain("MISSING_FRESH_GATE");
+    expect(gate("true").status).toBe(0);
+    expect(accept().status).toBe(0);
+  }, 30_000);
+
+  test("a malformed verdict is auditable and only its leg needs a fresh attempt", () => {
+    const args = taskArgs();
+    checked(["run", "--role", "implement", ...args]);
+    const first = runArb(["review", "--three-way", "--json", ...args], { MOCK_AGY_REPLY: "Verdict: ACCEPT." });
+    expect(first.status).toBe(6);
+    const legs = JSON.parse(first.stdout).attempts;
+    const failed = legs.find((leg: { engine: string }) => leg.engine === "agy");
+    expect(failed.verdict).toBe("INVALID_FORMAT");
+    expect(fs.readFileSync(failed.reply_path, "utf8")).toContain("Verdict: ACCEPT.");
+    checked(["gate", ...args, "--", "true"]);
+    expect(runArb(["accept", ...args]).stderr).toContain("REVIEW_NOT_ACCEPTED");
+    const retry = checked(["run", "--task", failed.task_id, "--role", failed.role, "--engine", failed.engine,
+      "--model", failed.requested_model, "--effort", failed.requested_effort, "--brief", failed.brief_path, "--json"]);
+    const last = JSON.parse(retry.stdout).attempts[0];
+    expect(last.review_round).toBe(failed.review_round);
+    const accepted = JSON.parse(checked(["accept", "--json", ...args]).stdout);
+    expect(accepted.reviewIds).toContain(last.attempt_id);
+    expect(accepted.reviewIds).not.toContain(failed.attempt_id);
+    for (const leg of legs) if (leg !== failed) expect(accepted.reviewIds).toContain(leg.attempt_id);
+  }, 15_000);
+
+  test("three-way rejection survives a retry and cross review excludes all contributing families", () => {
+    const args = taskArgs();
+    checked(["run", "--role", "debug_fix", ...args]);
+    checked(["run", "--role", "implement", ...args]);
+    const rev = checked(["review", "--three-way", "--json", ...args], { MOCK_AGY_REPLY: "ARB-VERDICT: REJECT" });
+    expect(JSON.parse(rev.stdout).attempts.map((a: any) => a.model_family)).toEqual(["gpt", "gemini", "claude"]);
+    checked(["gate", ...args, "--", "true"]);
+    expect(runArb(["accept", ...args]).stderr).toContain("REVIEW_NOT_ACCEPTED");
+    const again = checked(["review", "--json", ...args]);
+    expect(JSON.parse(again.stdout).attempts).toHaveLength(3);
+    checked(["accept", ...args]);
+    expect(runArb(["review", "--cross-model", "claude-sonnet-max", ...args]).stderr).toContain("SELF_FAMILY");
+  }, 25_000);
+
+  test("live and orphaned workers retain one writer lock across package directories", async () => {
+    const args = taskArgs();
+    const sub = path.join(repoDir, "pkg");
+    fs.mkdirSync(sub);
+    const child = checked(["run", "--role", "implement", "--detach", "--json", ...args], { MOCK_CODEX_BEHAVIOR: "wait_for_cancel" });
+    const id = JSON.parse(child.stdout).attempt_id ?? JSON.parse(child.stdout).attempt?.attempt_id;
+    const db = new ArbDatabase(arbHome);
+    try {
+      const deadline = Date.now() + 5000;
+      while (!db.getAttempt(id)?.engine_stamp && Date.now() < deadline) await Bun.sleep(20);
+      const writer = db.getAttempt(id)!;
+      expect(writer.engine_stamp).toBeTruthy();
+      expect(runArb(["run", "--role", "implement", ...args, "-C", sub]).stderr).toContain("WRITE_LOCKED");
+      expect(runArb(["gate", ...args, "-C", sub, "--", "true"]).stderr).toContain("WRITE_LOCKED");
+      expect(runArb(["accept", ...args, "-C", sub]).stderr).toContain("WRITE_LOCKED");
+      process.kill(writer.pid!, "SIGKILL");
+      await Bun.sleep(150);
+      const reconciliation = runArb(["reconcile", "--abandon-dead", "-C", sub, "--json"]);
+      expect(JSON.parse(reconciliation.stdout).stillUnknown).toContain(id);
+      expect(runArb(["accept", ...args]).stderr).toContain("WRITE_LOCKED");
+      checked(["cancel", id]);
+      expect(db.getAttempt(id)?.status).toBe("cancelled");
+      checked(["run", "--role", "implement", ...args, "-C", sub]);
+    } finally {
+      runArb(["cancel", id]);
+      db.close();
+    }
+  }, 15_000);
+
+  test("cancel drains a child in an independent session before the writer lock is released", async () => {
+    const args = taskArgs();
+    const file = path.join(tempRoot, "member.pid");
+    const attempt = checked(["run", "--role", "implement", "--json", "--detach", ...args],
+      { MOCK_CODEX_BEHAVIOR: "detached_child", MEMBER_PID_FILE: file });
+    const id = JSON.parse(attempt.stdout).attempt_id;
+    try {
+      const deadline = Date.now() + 10000;
+      while (!fs.existsSync(file) && Date.now() < deadline) await Bun.sleep(20);
+      const pid = Number(fs.readFileSync(file, "utf8"));
+      const group = spawnSync("/bin/ps", ["-p", String(pid), "-o", "pgid="], { encoding: "utf8" });
+      expect(Number(group.stdout.trim())).toBe(pid);
+      checked(["cancel", id]);
+      expect(() => process.kill(pid, 0)).toThrow();
+      checked(["run", "--role", "implement", ...args]);
+    } finally { runArb(["cancel", id]); }
+  }, 25_000);
+
+  test("only a proven rollback excludes an unidentified cancelled writer", async () => {
+    for (const revert of [false, true]) {
+      fs.writeFileSync(path.join(repoDir, "app.txt"), "baseline");
+      const args = taskArgs("rollback-" + revert);
+      const child = checked(["run", "--role", "implement", "--detach", "--json", ...args], { MOCK_CODEX_BEHAVIOR: "dirty_cancel" });
+      const id = JSON.parse(child.stdout).attempt_id;
+      try {
+        const deadline = Date.now() + 10000;
+        while (fs.readFileSync(path.join(repoDir, "app.txt"), "utf8") !== "partial-write" && Date.now() < deadline) await Bun.sleep(20);
+        expect(fs.readFileSync(path.join(repoDir, "app.txt"), "utf8")).toBe("partial-write");
+        checked(["cancel", id]);
+      } finally { runArb(["cancel", id]); }
+      if (revert) fs.writeFileSync(path.join(repoDir, "app.txt"), "baseline");
+      checked(["run", "--role", "implement", ...args]);
+      const review = ["review", "--important", "--impl-family", "gpt", ...args];
+      if (revert) {
+        checked(review);
+        checked(["gate", ...args, "--", "true"]);
+        checked(["accept", ...args]);
+      } else expect(runArb(review).stderr).toContain("UNKNOWN_WRITER_FAMILY");
+    }
+  }, 30_000);
+
+  test("live advisory reads can overlap a writer in both launch orders", () => {
+    const live = taskArgs("live");
+    const write = taskArgs("writer");
+    const start = (role: string, args: string[]) => JSON.parse(checked(
+      ["run", "--role", role, "--detach", "--json", ...args], { MOCK_CODEX_BEHAVIOR: "wait_for_cancel" }).stdout).attempt_id;
+    const reader = start("explore", ["--live", ...live]);
+    try {
+      checked(["run", "--role", "implement", ...write]);
+    } finally { checked(["cancel", reader]); }
+    const writer = start("implement", write);
+    try {
+      const result = JSON.parse(checked(["run", "--live", "--role", "explore", "--json", ...live]).stdout).attempts[0];
+      expect(result.live_read).toBe(1);
+      expect(result.start_tree_hash).toBeNull();
+      expect(result.end_tree_hash).toBeNull();
+      expect(runArb(["run", "--role", "cold_review", "--live", ...live]).stderr).toContain("INVALID_LIVE_READ");
+      expect(runArb(["run", "--role", "explore", ...live]).stderr).toContain("WRITE_LOCKED");
+    } finally { checked(["cancel", writer]); }
+  }, 15_000);
+
+  test("all native writer adapters allow source edits and protect arb state and shared Git", () => {
+    const args = taskArgs();
+    const paths = [path.join(arbHome, "state.db"), args[3]!, path.join(repoDir, ".git", "HEAD")];
+    const env = { PROBE_WRITER: "1", EXPECT_PROTECTED: JSON.stringify(paths) };
+    for (const [engine, model] of [["claude", "claude-sonnet-5-5"], ["agy", "gemini-4-neon"], ["pi", "openai/gpt-6.2-sol"]]) {
+      checked(["run", "--role", "debug_fix", "--engine", engine!, "--model", model!, ...args], env);
+      expect(fs.readFileSync(path.join(repoDir, "writer-output.txt"), "utf8")).toBe("ok");
+      fs.unlinkSync(path.join(repoDir, "writer-output.txt"));
+    }
+  }, 15_000);
+
+  test("accept reserves the worktree without holding a SQLite write transaction during git", async () => {
+    const args = taskArgs();
+    checked(["run", "--role", "implement", ...args]);
+    checked(["review", ...args]);
+    checked(["gate", ...args, "--", "true"]);
+    const marker = path.join(tempRoot, "hash-started");
+    const release = path.join(tempRoot, "continue-hash");
+    writeExecutable(path.join(mockBinDir, "git"), `#!/bin/sh
+for arg do
+  if [ "$arg" = add ]; then
+    touch "$ARB_TEST_MARKER"
+    while [ ! -e "$ARB_TEST_RELEASE" ]; do sleep .05; done
+    break
+  fi
+done
+exec /usr/bin/git "$@"
+`);
+    const cli = Bun.spawn([process.execPath, ARB_BIN, "accept", ...args], { stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, PATH: mockBinDir + ":" + process.env.PATH, ARB_HOME: arbHome,
+        ARB_TEST_MARKER: marker, ARB_TEST_RELEASE: release } });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(marker) && Date.now() < deadline) await Bun.sleep(20);
+      expect(fs.existsSync(marker)).toBe(true);
+      const connection = new Database(path.join(arbHome, "state.db"));
+      try { connection.exec("PRAGMA busy_timeout=200; BEGIN IMMEDIATE; ROLLBACK"); }
+      finally { connection.close(); }
+      expect(runArb(["run", "--role", "implement", ...args]).stderr).toContain("GATE_LOCKED");
+    } finally {
+      fs.writeFileSync(release, "");
+      expect(await cli.exited).toBe(0);
+    }
+  }, 15_000);
+
+  test("gate lock excludes a second gate and a writer while permitting a stable review", () => {
+    const args = taskArgs();
+    const db = new ArbDatabase(arbHome);
+    const root = resolveWorktree(repoDir);
+    try {
+      db.acquireGateLock(root, "first");
+      expect(runArb(["gate", ...args, "--", "true"]).stderr).toContain("GATE_LOCKED");
+      expect(runArb(["run", "--role", "implement", ...args]).stderr).toContain("GATE_LOCKED");
+      checked(["run", "--role", "cold_review", ...args]);
+    } finally { db.releaseGateLock(root, "first"); db.close(); }
+    checked(["gate", ...args, "--", "true"]);
+  });
+
+  test("reconcile preserves unbound launches and ignores public replies left by another attempt", () => {
+    const db = new ArbDatabase(arbHome);
+    const root = resolveWorktree(repoDir);
+    const brief = taskArgs()[3]!;
+    try {
+      const row = db.createAttempt({ taskId: "startup", worktree: root, projectSlug: computeProjectSlug(root),
+        engine: "codex", role: "cold_review", requestedModel: "gpt-6.2-astra", requestedEffort: "max",
+        permissionMode: "read-only", briefPath: brief, resultPath: brief + ".result", replyPath: brief + ".reply",
+        startTreeHash: computeTreeHash(root) });
+      expect(db.reconcile({ worktree: root }).stillRunning).toContain(row.attempt_id);
+      fs.writeFileSync(row.reply_path, "Verdict: ACCEPT");
+      db.db.query("UPDATE attempts SET launch_pid=NULL WHERE attempt_id=?").run(row.attempt_id);
+      expect(db.reconcile({ worktree: root }).abandoned).toContain(row.attempt_id);
+      expect(db.getAttempt(row.attempt_id)?.verdict).toBeNull();
+    } finally { db.close(); }
+  });
+
+  test("upgrading a package-local ledger preserves the stop rule, task history, and three-way requirement", () => {
+    const sub = path.join(repoDir, "pkg");
+    fs.mkdirSync(sub);
+    const args = taskArgs();
+    const write = checked(["run", "--role", "implement", ...args, "--json"]);
+    const writer = JSON.parse(write.stdout).attempts[0].attempt_id;
+    checked(["review", "--three-way", ...args]);
+    checked(["gate", ...args, "--", "true"]);
+    const reject = ["reject", ...args, "--subsystem", "test", "--kind", "race", "--note", "fixture"];
+    checked(reject);
+    expect(runArb(reject).status).toBe(2);
+
+    // Recreate the pre-migration ledger shape and its package-local project key.
+    const legacy = new Database(path.join(arbHome, "state.db"));
+    try {
+      for (const table of ["tasks", "attempts", "gates"]) {
+        legacy.query(`UPDATE ${table} SET project_slug='package-old', worktree=?`).run(sub);
+      }
+      legacy.exec("UPDATE defect_hits SET project_slug='package-old'");
+      for (const [table, columns] of Object.entries({
+        tasks: ["review_round", "required_reviews"],
+        attempts: ["review_round", "run_dir", "launch_pid", "engine_pid", "engine_stamp", "cancel_requested", "live_read"],
+        gates: ["start_tree_hash", "write_attempt_id"],
+      })) {
+        for (const column of columns) legacy.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+      }
+      legacy.exec("PRAGMA user_version=0");
+    } finally { legacy.close(); }
+
+    const db = new ArbDatabase(arbHome);
+    try {
+      const task = db.getTask(computeProjectSlug(repoDir), "audit")!;
+      expect(task.status).toBe("stopped");
+      expect(task.required_reviews).toBe(3);
+      expect(db.getAttempt(writer)?.run_dir).toBe(sub);
+      expect(db.getAttempt(writer)?.worktree).toBe(resolveWorktree(repoDir));
+      expect(db.getTask("package-old", "audit")).toBeNull();
+    } finally { db.close(); }
+    expect(runArb(["accept", ...args, "-C", sub]).stderr).toContain("TASK_REJECTED");
+    checked(["reset-stop", ...args]);
+    expect(runArb(["accept", ...args]).stderr).toContain("MISSING_IMPLEMENTATION");
+  }, 15_000);
+
+  test("Codex resume pins its sandbox and requires fresh model evidence for this turn", () => {
+    const args = taskArgs();
+    const result = checked(["run", "--role", "explore", "--json", ...args]);
+    const id = JSON.parse(result.stdout).attempts[0].attempt_id;
+    const resume = ["run", "--role", "explore", "--resume", id, ...args];
+    checked(resume, { EXPECT_SANDBOX: "read-only" });
+    expect(runArb(resume, { EXPECT_SANDBOX: "read-only", MOCK_CODEX_BEHAVIOR: "missing_model" }).status).toBe(4);
+    for (const flag of ["--fork", "--resume"]) {
+      expect(runArb(["run", "--role", "debug", flag, id, ...args]).stderr).toContain("SESSION_SCOPE_MISMATCH");
+    }
+    expect(runArb(["run", "--role", "audit", "--fork", id, ...args]).status).toBe(1);
+  });
+
+  test("sandbox protects control state, linked git metadata, and neighboring projects", () => {
+    const linked = path.join(tempRoot, "linked");
+    expect(spawnSync("git", ["-C", repoDir, "worktree", "add", "--detach", linked]).status).toBe(0);
+    const args = taskArgs();
+    const paths = [path.join(arbHome, "state.db"), path.join(arbHome, "config.toml"), args[3]!,
+      path.join(repoDir, ".git", "HEAD"), path.join(repoDir, "app.txt"), path.join(linked, "app.txt")];
+    checked(["run", "--role", "debug", ...args, "-C", linked], { EXPECT_PROTECTED: JSON.stringify(paths), MOCK_CLAUDE_BEHAVIOR: "probe_ro" });
+  }, 15_000);
+
+  test("Claude requires unambiguous model evidence; custom roles round-trip through TOML", () => {
+    const args = taskArgs();
+    checked(["run", "--role", "adhoc", "--engine", "codex", "--model", "gpt-6.2-astra", ...args]);
+    checked(["set", "role", "review.package", "codex-astra-max"]);
+    checked(["run", "--role", "review.package", ...args]);
+    const ambiguous = { EXTRA_CLAUDE_USAGE: "1" };
+    expect(runArb(["run", "--role", "debug", ...args], ambiguous).status).toBe(4);
+    checked(["run", "--role", "debug", ...args], { ...ambiguous, EXPLICIT_CLAUDE_MODEL: "claude-sonnet-5-5" });
+  }, 15_000);
+
+  test("background agy hooks opt out and large briefs stay off engine argv", () => {
+    const args = taskArgs();
+    fs.writeFileSync(args[3]!, "UNIQUE_BRIEF_BODY" + "X".repeat(300000));
+    checked(["run", "--role", "audit", ...args], { CHECK_AGY_PROMPT: args[3]! });
+    checked(["run", "--role", "explore", "--engine", "pi", "--model", "deepseek/deepseek-flash", ...args], { CHECK_PI_STDIN: "1" });
+    for (const hook of ["pre-invocation", "stop"]) {
+      const result = spawnSync(process.execPath, [ARB_BIN, "hook", hook], {
+        input: JSON.stringify({ conversationId: "worker", terminationReason: "ERROR" }), encoding: "utf8",
+        env: { ...process.env, ARB_HOME: arbHome, ARB_AGY_WORKER: "1" },
+      });
+      expect(result.stdout.trim()).toBe("{}");
+    }
+    expect(fs.existsSync(path.join(arbHome, "agy-sessions.json"))).toBe(false);
+  }, 15_000);
+
+  test("expired quota cache and unrelated handoff transcripts stay out of routing", () => {
+    const args = taskArgs();
+    const past = new Date(Date.now() - 10000).toISOString();
+    for (const [stamp, reset] of [[Date.now(), past], [Date.now()-3600000, new Date(Date.now()+300000).toISOString()]] as const) {
+      fs.writeFileSync(path.join(arbHome, "agy-quota-cache.json"), JSON.stringify({ fetchedAtMs: stamp,
+        buckets: [{ id: "gemini-5h", remainingFraction: 0, resetTimeIso: reset }] }));
+      const result = checked(["run", "--role", "implement_fast", "--fallback-codex", "--json", ...args]);
+      expect(JSON.parse(result.stdout).attempts[0].engine).toBe("agy");
+    }
+    const foreign = { transcriptPath: args[3], workspacePaths: [mockBinDir], conversationId: "other-project" };
+    fs.writeFileSync(path.join(arbHome, "agy-sessions.json"), JSON.stringify({ __latest__: foreign }));
+    const handoff = checked(["handoff", "codex-astra", "--json", "-C", repoDir]);
+    expect(JSON.parse(handoff.stdout).conversationId).toBeNull();
+  }, 15_000);
 });
 
 describe("arb pure-CLI control plane & 4 hard fault probes", () => {
@@ -319,6 +763,7 @@ describe("arb pure-CLI control plane & 4 hard fault probes", () => {
         env: {
           ...process.env,
           ARB_HOME: arbHome,
+          CODEX_HOME: path.join(tempRoot, "codex"),
           ARB_CODEX_BIN: path.join(mockBinDir, "mock-codex"),
           MOCK_CODEX_BEHAVIOR: "sleep",
           MOCK_REPLY: "Implemented W1 cleanly.",
@@ -379,7 +824,7 @@ describe("arb pure-CLI control plane & 4 hard fault probes", () => {
       ["run", "--role", "implement", "--task", "W2b", "--brief", briefPath, "-C", repoDir],
       { MOCK_OBSERVED_MODEL: "gpt-5-fallback", MOCK_REPLY: "Done" },
     );
-    expect(mismatchRes.status).toBe(1);
+    expect(mismatchRes.status).toBe(4);
     expect(mismatchRes.stderr).toContain("MODEL_MISMATCH");
   });
 
@@ -445,7 +890,7 @@ describe("arb pure-CLI control plane & 4 hard fault probes", () => {
     expect(codexOverride.status).toBe(0);
     expect(JSON.parse(codexOverride.stdout).attempts[0].engine).toBe("codex");
     expect(JSON.parse(codexOverride.stdout).attempts[0].requested_model).toBe("gpt-6.2-astra");
-  });
+  }, 15_000);
 
   test("Probe 4: blocks read-only --resume --write, self-family review, stale TEST-*.xml gate, and enforces full tree_hash accept + 2nd-hit stop rule", () => {
     const briefPath = path.join(arbHome, "briefs", "proj", "W4.md");
@@ -567,7 +1012,7 @@ describe("arb pure-CLI control plane & 4 hard fault probes", () => {
       "-C",
       repoDir,
       "--",
-      "echo 'tests completed (cached)'",
+      "echo", "tests completed (cached)",
     ]);
     expect(staleGate.status).toBe(1);
     expect(staleGate.stderr).toContain("STALE_TEST_REPORT");
@@ -587,7 +1032,7 @@ describe("arb pure-CLI control plane & 4 hard fault probes", () => {
       "--expect-reports",
       "1",
       "--",
-      `touch "${xmlFile}" && echo "BUILD SUCCESSFUL"`,
+      "touch", xmlFile,
     ]);
     expect(freshGate.status).toBe(0);
 

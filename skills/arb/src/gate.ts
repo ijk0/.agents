@@ -42,51 +42,53 @@ export async function runHostGate(opts: {
     throw new ArbGuardError("INVALID_GATE_CMD", "arb gate requires a command after '--'");
   }
 
-  const realWorktree = resolveWorktree(opts.worktree);
+  if (opts.expectReports !== undefined && (!Number.isSafeInteger(opts.expectReports) || opts.expectReports < 0)) {
+    throw new ArbGuardError("INVALID_REPORT_COUNT", "expected report count must be a nonnegative integer");
+  }
+  const runDir = fs.realpathSync(opts.worktree);
+  const realWorktree = resolveWorktree(runDir);
   const projectSlug = computeProjectSlug(realWorktree);
   const gateId = generateId("gate");
   const logPath = path.join(opts.db.logsDir, `${gateId}.log`);
   const markerPath = path.join(opts.db.logsDir, `${gateId}.start`);
 
-  opts.db.acquireGateLock(realWorktree, gateId);
-
+  // Reserve the gate and supersede the previous result before any fallible I/O.
+  opts.db.db.transaction(() => {
+    opts.db.acquireGateLock(realWorktree, gateId);
+    opts.db.recordGateStart({
+      gateId, taskId: opts.taskId, projectSlug, worktree: realWorktree,
+      command: JSON.stringify(opts.commandArgs), logPath, startedAtMs: Date.now(),
+    });
+  }).immediate();
+  let preTreeHash = "";
   try {
     fs.mkdirSync(opts.db.logsDir, { recursive: true });
     fs.writeFileSync(markerPath, `${Date.now()}\n`, "utf8");
     const markerMtimeMs = fs.statSync(markerPath).mtimeMs;
-    const preTreeHash = computeTreeHash(realWorktree);
-    const commandStr = opts.commandArgs.join(" ");
-
-    opts.db.recordGateStart({
-      gateId,
-      taskId: opts.taskId,
-      projectSlug,
-      worktree: realWorktree,
-      command: commandStr,
-      treeHash: preTreeHash,
-      logPath,
-      startedAtMs: Math.floor(markerMtimeMs),
-    });
-
-    const logStream = fs.createWriteStream(logPath, { flags: "w" });
-    const exitCode = await new Promise<number>((resolve, reject) => {
-      const child = spawn("/bin/sh", ["-c", commandStr], {
-        cwd: realWorktree,
-        env: process.env,
-        stdio: ["ignore", "pipe", "pipe"],
+    preTreeHash = computeTreeHash(realWorktree);
+    opts.db.db.query("UPDATE gates SET start_tree_hash=?, tree_hash=? WHERE gate_id=?")
+      .run(preTreeHash, preTreeHash, gateId);
+    const logFd = fs.openSync(logPath, "w");
+    let spawnError: string | undefined;
+    let exitCode: number;
+    try {
+      exitCode = await new Promise<number>((resolve) => {
+        const child = spawn(opts.commandArgs[0]!, opts.commandArgs.slice(1), {
+          cwd: runDir,
+          env: process.env,
+          stdio: ["ignore", logFd, logFd],
+        });
+        child.on("error", err => { spawnError = err.message; });
+        child.on("close", code => resolve(code ?? 1));
       });
-      child.stdout.on("data", (chunk) => logStream.write(chunk));
-      child.stderr.on("data", (chunk) => logStream.write(chunk));
-      child.on("error", reject);
-      child.on("close", (code) => {
-        logStream.end(() => resolve(code ?? 1));
-      });
-    });
+    } finally {
+      fs.closeSync(logFd);
+    }
 
     const postTreeHash = computeTreeHash(realWorktree);
     const scanRoot = opts.reportDir
-      ? path.resolve(realWorktree, opts.reportDir)
-      : realWorktree;
+      ? path.resolve(runDir, opts.reportDir)
+      : runDir;
     const xmlFiles = findTestXmlFiles(scanRoot);
 
     let freshReports = 0;
@@ -105,7 +107,10 @@ export async function runHostGate(opts: {
     let errorMessage: string | null = null;
 
     if (exitCode !== 0) {
-      errorMessage = `command exited with code ${exitCode}`;
+      errorMessage = spawnError || `command exited with code ${exitCode}`;
+    } else if (postTreeHash !== preTreeHash) {
+      status = "failed";
+      errorMessage = `TREE_HASH_DRIFT: gate started on ${preTreeHash} and finished on ${postTreeHash}`;
     } else if (staleReports > 0) {
       status = "failed";
       errorMessage = `STALE_TEST_REPORT: found ${staleReports} stale TEST-*.xml file(s) older than gate start marker`;
@@ -140,6 +145,12 @@ export async function runHostGate(opts: {
       gate: finalized,
       summaryLines: relevant.length > 0 ? relevant : tailFallback,
     };
+  } catch (err) {
+    const gate = opts.db.finalizeGate({
+      gateId, status: "failed", exitCode: 1, treeHash: preTreeHash, freshReports: 0, staleReports: 0,
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
+    return { gate, summaryLines: [] };
   } finally {
     try {
       fs.rmSync(markerPath, { force: true });
