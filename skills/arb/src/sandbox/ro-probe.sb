@@ -5,10 +5,6 @@
 (allow file-write*
   (subpath (param "SCRATCH"))
   (literal "/dev/null")
-  (subpath (string-append (param "CLAUDE_STATE") "/projects"))
-  (subpath (string-append (param "CLAUDE_STATE") "/sessions"))
-  (subpath (string-append (param "CLAUDE_STATE") "/debug"))
-  (subpath (string-append (param "CLAUDE_STATE") "/shell-snapshots"))
   (subpath (string-append (param "AGY_STATE") "/brain"))
   (subpath (string-append (param "AGY_STATE") "/conversations"))
   (subpath (string-append (param "AGY_STATE") "/log"))
@@ -17,6 +13,14 @@
   (literal (string-append (param "AGY_STATE") "/conversation_summaries.db"))
   (literal (string-append (param "AGY_STATE") "/conversation_summaries.db-wal"))
   (literal (string-append (param "AGY_STATE") "/conversation_summaries.db-shm")))
+;; Claude records only this attempt's session under this worktree's project dir.
+;; Unsandboxed sessions source shell snapshots and load project memory and
+;; transcripts from the same directory.
+(allow file-write-create
+  (require-all (vnode-type DIRECTORY)
+    (regex (string-append "^" (param "CLAUDE_PROJECTS_RE") "(/" (param "CLAUDE_PROJECT_RE") ")?$"))))
+(allow file-write*
+  (regex (string-append "^" (param "CLAUDE_PROJECTS_RE") "/" (param "CLAUDE_PROJECT_RE") "/" (param "CLAUDE_SESSION") "([.]jsonl|/.*)?$")))
 (if (string=? (param "MODE") "workspace-write")
   (allow file-write*
     (subpath (param "WORKTREE_REAL"))

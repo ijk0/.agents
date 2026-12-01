@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { createEngineSandbox } from "../sandbox.ts";
@@ -9,7 +10,9 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
   const claudeBin = resolveExecutable("ARB_CLAUDE_BIN", "claude");
   const briefRaw = fs.readFileSync(ctx.briefPath, "utf8");
 
-  const sandbox = createEngineSandbox({ ...ctx, engine: "claude" });
+  // Name the session before launch so the sandbox can admit only its records.
+  const sessionId = ctx.resumeSessionId ?? randomUUID();
+  const sandbox = createEngineSandbox({ ...ctx, engine: "claude", claudeSessionId: sessionId });
 
   try {
     const preamble =
@@ -44,7 +47,9 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
     if (ctx.resumeSessionId) {
       rawCmd.push("--resume", ctx.resumeSessionId);
     } else if (ctx.forkSessionId) {
-      rawCmd.push("--resume", ctx.forkSessionId, "--fork-session");
+      rawCmd.push("--resume", ctx.forkSessionId, "--fork-session", "--session-id", sessionId);
+    } else {
+      rawCmd.push("--session-id", sessionId);
     }
 
     // Clear CLAUDECODE and CLAUDE_CODE_SUBAGENT_MODEL so nested invocations never

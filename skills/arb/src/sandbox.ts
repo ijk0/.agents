@@ -20,6 +20,27 @@ function toDataVolumePath(realPath: string): string {
   return realPath;
 }
 
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function claudeProjectSlug(dir: string): string {
+  return dir.replace(/[^a-zA-Z0-9]/g, "-");
+}
+
+function claudeProjectDirPattern(dirs: string[]): string {
+  const unique = [...new Set(dirs.map((d) => fs.realpathSync(d)))];
+  const parts = unique.map((d) => {
+    const slug = claudeProjectSlug(d);
+    return slug.length <= 200
+      ? escapeRegex(slug)
+      : `${escapeRegex(slug.slice(0, 200))}-[0-9a-z]+`;
+  });
+  return parts.length === 1 ? parts[0]! : `(${parts.join("|")})`;
+}
+
 export function createEngineSandbox(opts: {
   attemptId: string;
   engine: "agy" | "claude" | "pi";
@@ -29,7 +50,14 @@ export function createEngineSandbox(opts: {
   worktree: string;
   briefsRootDir: string;
   briefPath: string;
+  claudeSessionId?: string;
 }): EngineSandbox {
+  // Unsandboxed Claude sessions source shell snapshots and load memory and
+  // transcripts from the shared config directory. The profile admits only the
+  // records of the session named here.
+  if (opts.engine === "claude" && !SESSION_ID.test(opts.claudeSessionId ?? "")) {
+    throw new Error(`Claude session id must be a UUID: ${opts.claudeSessionId ?? "missing"}`);
+  }
   fs.mkdirSync(opts.worktree, { recursive: true });
   fs.mkdirSync(opts.briefsRootDir, { recursive: true });
   const briefParent = path.dirname(path.resolve(opts.briefPath));
@@ -44,7 +72,17 @@ export function createEngineSandbox(opts: {
   const git = spawnSync("git", ["-C", worktreeReal, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" });
   const commonGit = git.status === 0 ? fs.realpathSync(git.stdout.trimEnd()) : path.join(worktreeReal, ".git");
   const arbHome = fs.realpathSync(opts.arbHome);
-  const claudeState = opts.engine === "claude" ? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude")) : roTmpDir;
+  // Seatbelt matches resolved paths; a symlinked config or projects dir would match nothing.
+  const claudeConfig = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
+  const claudeState = opts.engine !== "claude" ? roTmpDir
+    : fs.existsSync(claudeConfig) ? fs.realpathSync(claudeConfig) : claudeConfig;
+  const claudeProjects = path.join(claudeState, "projects");
+  const claudeProjectsReal = opts.engine !== "claude" ? path.join(roTmpDir, "projects")
+    : fs.existsSync(claudeProjects) ? fs.realpathSync(claudeProjects) : claudeProjects;
+  const claudeProjectRe = opts.engine === "claude"
+    ? claudeProjectDirPattern([opts.worktree, worktreeReal])
+    : "no-claude-project";
+  const claudeSession = opts.engine === "claude" ? opts.claudeSessionId! : "no-claude-session";
   const agyState = opts.engine === "agy" ? path.join(os.homedir(), ".gemini", "antigravity-cli") : roTmpDir;
   const briefsReal = fs.realpathSync(opts.briefsRootDir);
   const briefParentReal = fs.realpathSync(briefParent);
@@ -61,7 +99,9 @@ export function createEngineSandbox(opts: {
         "-D",
         `SCRATCH=${roTmpDir}`,
         "-D", `MODE=${opts.permissionMode}`,
-        "-D", `CLAUDE_STATE=${claudeState}`,
+        "-D", `CLAUDE_PROJECTS_RE=${escapeRegex(claudeProjectsReal)}`,
+        "-D", `CLAUDE_PROJECT_RE=${claudeProjectRe}`,
+        "-D", `CLAUDE_SESSION=${claudeSession}`,
         "-D", `AGY_STATE=${agyState}`,
         "-D", `ARB_HOME_REAL=${arbHome}`,
         "-D", `ARB_HOME_DATA=${toDataVolumePath(arbHome)}`,

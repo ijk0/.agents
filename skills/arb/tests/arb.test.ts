@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { parseReviewVerdict } from "../src/brief.ts";
 import { ArbDatabase } from "../src/db.ts";
+import { claudeProjectSlug } from "../src/sandbox.ts";
 import { computeTreeHash, computeProjectSlug, resolveWorktree } from "../src/tree.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
@@ -181,6 +182,23 @@ if (mode === "probe_ro") {
 
 const isFork = args.includes("--fork-session");
 const sessId = isFork ? "claude-forked-sess-888" : "claude-sess-555";
+if (process.env.CLAUDE_OWN_SESSION_PROBE) {
+  const own = args[args.indexOf("--session-id") + 1];
+  if (!args.includes("--session-id")) throw new Error("arb did not name the Claude session");
+  const slug = fs.realpathSync(process.cwd()).replace(/[^a-zA-Z0-9]/g, "-");
+  const project = path.join(process.env.CLAUDE_CONFIG_DIR, "projects", slug);
+  fs.mkdirSync(path.join(project, own, "subagents"), { recursive: true });
+  fs.appendFileSync(path.join(project, own + ".jsonl"), "{}\\n");
+  fs.writeFileSync(path.join(project, own, "subagents", "agent-1.jsonl"), "{}\\n");
+  // Planting our own session UUID in another project directory must be refused.
+  const foreignTranscript = path.join(process.env.CLAUDE_CONFIG_DIR, "projects", "-host", own + ".jsonl");
+  let foreignBlocked = false;
+  try { fs.writeFileSync(foreignTranscript, "{}\\n"); } catch (err) {
+    if (["EPERM", "EACCES"].includes(err.code)) foreignBlocked = true;
+    else throw err;
+  }
+  if (!foreignBlocked) throw new Error("unprotected foreign project transcript: " + foreignTranscript);
+}
 if (process.env.EXPECT_PROTECTED) {
   if (process.env.PROBE_WRITER) fs.writeFileSync("writer-output.txt", "ok");
   for (const file of JSON.parse(process.env.EXPECT_PROTECTED)) {
@@ -652,6 +670,34 @@ exec /usr/bin/git "$@"
     const paths = [path.join(arbHome, "state.db"), path.join(arbHome, "config.toml"), args[3]!,
       path.join(repoDir, ".git", "HEAD"), path.join(repoDir, "app.txt"), path.join(linked, "app.txt")];
     checked(["run", "--role", "debug", ...args, "-C", linked], { EXPECT_PROTECTED: JSON.stringify(paths), MOCK_CLAUDE_BEHAVIOR: "probe_ro" });
+  }, 15_000);
+
+  test("Claude records only its own session in the shared config directory", () => {
+    const args = taskArgs();
+    const config = path.join(tempRoot, "claude-config");
+    const host = path.join(config, "projects", "-host");
+    const hostSession = "0f1e2d3c-4b5a-4968-8776-655443322110";
+    const shared = [
+      path.join(config, "shell-snapshots", "snapshot-zsh-1-host.sh"),
+      path.join(host, "memory", "MEMORY.md"),
+      path.join(host, hostSession + ".jsonl"),
+      path.join(host, hostSession, "workflows", "review.js"),
+      path.join(config, "sessions", "1.json"),
+      path.join(config, "settings.json"),
+    ];
+    for (const file of shared) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "host\n");
+    }
+    // Resolved and symlinked (tmpdir) spellings must both match what Seatbelt sees.
+    for (const [role, dir] of [["debug", fs.realpathSync(config)], ["debug_fix", config]]) {
+      checked(["run", "--role", role!, ...args], { CLAUDE_CONFIG_DIR: dir!, CLAUDE_OWN_SESSION_PROBE: "1", EXPECT_PROTECTED: JSON.stringify(shared) });
+    }
+    for (const file of shared) expect(fs.readFileSync(file, "utf8")).toBe("host\n");
+    const repoProj = path.join(config, "projects", claudeProjectSlug(fs.realpathSync(repoDir)));
+    const own = fs.readdirSync(repoProj).filter(name => name.endsWith(".jsonl"));
+    expect(own).toHaveLength(2);
+    expect(fs.readdirSync(host).filter(name => name.endsWith(".jsonl"))).toEqual([hostSession + ".jsonl"]);
   }, 15_000);
 
   test("tree hash sees a same-size edit made in the second its index entry was cached", () => {
