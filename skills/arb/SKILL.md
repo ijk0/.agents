@@ -44,11 +44,13 @@ arb review --task <task-id> --brief <impl-brief.md> -C <repo> [--important | --t
 
 # Wait, inspect ledger, or reconcile after session compaction / disconnect
 arb wait <attempt-id...>
+arb cancel <attempt-id>
 arb status [-C <repo>] [--task <task-id>] [--json]
 arb reconcile [-C <repo>] [--abandon-dead]
 
 # Host build/test gate and deterministic tree_hash acceptance / stop-rule rejection
-arb gate --task <task-id> -C <repo> [--report-dir <dir>] [--expect-reports <N>] -- <build-and-test-cmd>
+arb gate --task <task-id> -C <repo> [--report-dir <dir>] [--expect-reports <N>] -- <executable> [args...]
+# For a compound command use, for example, -- sh -c 'bun run build && bun test'
 arb accept --task <task-id> -C <repo> [--important]
 arb reject --task <task-id> -C <repo> --subsystem <name> --kind <defect-kind> --note "<summary>"
 ```
@@ -86,9 +88,11 @@ arb reject --task <task-id> -C <repo> --subsystem <name> --kind <defect-kind> --
 **Model & Sandbox Invariants (enforced in `arb` code)**:
 1. **Effort ceilings per CLI**: Official `claude` supports `low|medium|high|xhigh|max` (including true `max` on `claude-sonnet-5-5` and `claude-opus-5-5`). `pi` supports `off..max` across `deepseek/*`, `openai/*`, and `anthropic/*` relays. `agy` caps `claude-opus-5-5`, `claude-sonnet-5-5`, and `gemini-4-carbon` at `low|medium|high` (`high` max) while `gemini-4-neon` reaches `xhigh`.
 2. **No `ultra` in Codex**: `ultra` spawns nested subagents inside Codex; keep one `arb` dispatch = one focused task.
-3. **Single writer per worktree**: at most one `workspace-write` attempt may run per worktree. If a session disconnects leaving an attempt `unknown`, run `arb reconcile -C <repo>` before dispatching any new write. Read-only tasks (`explore`, `debug`, `review`) may run in parallel without limit.
-4. **Never `--resume` a read-only attempt with write permissions**: `arb` blocks `--resume` from `read-only` into `workspace-write`. Use `--fork <attempt-id>` (supported on `codex`, `claude`, and `pi`) or dispatch a fresh write brief citing the `.reply.md`.
-5. **Zero silent model fallback**: `arb` verifies `observed_model` against `requested_model` and fails visibly (`exit 3` on empty reply, `exit 4` on model mismatch).
+3. **Worktree locks.** All package directories in a Git worktree share one writer lock. Stable readers can run with a source-preserving gate. Use `arb run --role explore --live` or `--role audit --live` for an advisory read while a writer is active. These results carry no snapshot hash and cannot count towards acceptance.
+   `arb cancel <attempt-id>` freezes identified descendants, checks their birth times and terminates them across process groups. Reconciliation checks the worker session and recorded processes before releasing the lock. A service that started a separate session and was reparented before discovery can outlive its engine.
+4. **Session continuity.** Resume and fork require the same engine and worktree. Moving a read-only session into write mode requires `--fork` on Codex, Claude, or Pi. Acceptance reviews start fresh sessions.
+5. **Model evidence.** Missing or mismatched model identity on an otherwise successful invocation returns exit 4. Empty output with a verified identity returns exit 3. Codex evidence comes from CLI events or the current turn’s session record. A relay controls the identity it reports.
+6. **Engine sandboxes.** Codex receives its native permission mode, including on resume. On macOS, Claude, agy, and Pi get private scratch and scoped runtime directories. Writers also receive the worktree. The sandbox protects briefs, Arbiter state, and Git metadata in both modes. Claude Bash uses the attempt scratch via `CLAUDE_CODE_TMPDIR`.
 
 ---
 
@@ -130,11 +134,13 @@ Shorter structure: Title + outside-repo location statement, exact question, scop
    - Read `<impl-brief>.reply.md` (never `<impl-brief>.result.md` unless diagnosing a failure).
 2. **Step 2 -- Parallel Verification (`review` + `gate`)**:
    - **Cold & Cross-Family Review**: `arb review --task <id> --brief <impl-brief.md> -C <repo> [--important]` (automatically embeds `agents/reviewer/SKILL.md`, runs fresh read-only `cold_review`, and on `--important` runs an orthogonal family `cross_review` / `cross_review_alt` in parallel). Never `--resume` the implementation thread to review itself.
-   - **Host Gate**: `arb gate --task <id> -C <repo> [--report-dir <dir>] [--expect-reports <N>] -- <gate-cmd>`. Enforces one gate per worktree and rejects stale `TEST-*.xml` reports older than the gate's start marker.
+   - **Host gate.** Pass the executable and its arguments after `--`. Keep build products in ignored directories. The gate requires a successful exit, fresh reports where requested, and identical starting and ending tree hashes. Run source generators during implementation and gate their output.
 3. **Step 3 -- Adjudication & Stop Rule**:
    - Filter findings for realistic reachability (ignore speculative style nits).
-   - **Clean**: run `arb accept --task <id> -C <repo> [--important]` -- verifies `implement`, `cold_review` (`ACCEPT`), orthogonal `cross_review` (`ACCEPT` when important), and fresh `gate` (`passed`) all match the exact same `tree_hash`.
-   - **Defect found**: record via `arb reject --task <id> -C <repo> --subsystem <subsys> --kind <kind> --note "<why>"`, then dispatch a scoped fix brief.
+   - **Acceptance.** Run `arb accept --task <id> -C <repo> [--important]` after the latest writer completes. The latest result for every required leg in the current round must contain one dedicated `ARB-VERDICT: ACCEPT` line. The latest gate must pass for this implementation and tree. Important tasks require a reviewer independent of every contributing writer family. A three-way task keeps all three legs on retry. Rejected tasks need a new fix attempt. Stopped tasks also need the stop-rule reset.
+   - **Existing ledgers.** The first ledger command upgrades the schema transactionally. Pending work requires a fresh review and gate. An implementation missing historical model evidence needs a new verified write.
+   - **Fix rounds.** Record a defect with `arb reject` and dispatch a scoped fix brief. Pass that same fix brief to the next `arb review --brief`. Passing the original implementation brief after a successful fix produces `BRIEF_MISMATCH`. A cancelled writer whose edits were discarded is excluded from contributor checks when the next writer starts at its original tree hash.
+   - **Retry one review leg.** Use `arb status --task <id> -C <repo> --json` to find the leg's generated `brief_path`, role, engine, model, and effort. For a tool failure or exit 6 (`INVALID_FORMAT`), start a fresh `arb run` with those values. For example, `arb run --role cross_review --engine claude --model claude-sonnet-5-5 --effort max --task <id> --brief <generated-cross-review.md> -C <repo>`. This records a new attempt for that role in the current round. Use a fix brief for substantive findings. A fresh full `arb review` keeps the task's highest required leg count.
    - **2nd-Hit Stop Rule**: on the 2nd rejection of the same `(subsystem, kind)` in the project, `arb reject` exits `2` (`STOP_RULE_TRIGGERED`) and locks further point-fix writes on that task. Stop patching one path at a time: enumerate every operation and event of that kind into the Contract Table, run Step 0 `design_review` at `max`, clear with `arb reset-stop --task <id> -C <repo>`, and fix every row in one pass.
 
 ---
