@@ -1,7 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export type ReviewVerdict = "ACCEPT" | "ACCEPT-WITH-FIXES" | "REJECT";
+export type ReviewVerdict = "ACCEPT" | "ACCEPT-WITH-FIXES" | "REJECT" | "INVALID_FORMAT";
+
+export const verdictInstruction = "End with exactly one plain line beginning ARB-VERDICT: followed by one of ACCEPT, ACCEPT-WITH-FIXES, or REJECT. Put explanations on separate lines.";
+
+export function isAcceptanceReview(role: string): boolean {
+  return ["cold_review", "cross_review", "cross_review_alt"].includes(role);
+}
+
+export function reviewSuffix(role: string): string {
+  return isAcceptanceReview(role) ? "\n\n" + verdictInstruction : "";
+}
 
 export function deriveArtifactPaths(briefPath: string): {
   briefPath: string;
@@ -44,30 +54,45 @@ export function appendResultLine(resultPath: string, line: string): void {
   fs.appendFileSync(resultPath, `${line}\n`, "utf8");
 }
 
-export function parseReviewVerdict(replyText: string): ReviewVerdict {
-  // Match explicit Verdict line from agents/reviewer/SKILL.md format first:
-  // e.g. "- **Verdict**: `ACCEPT`" or "Verdict: REJECT" or "## Verdict\nACCEPT-WITH-FIXES"
-  const explicit = replyText.match(
-    /(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*|#+\s*)?Verdict(?:\*\*)?\s*[:\-]?\s*`?(ACCEPT-WITH-FIXES|ACCEPT|REJECT)\b`?/i,
-  );
-  if (explicit && explicit[1]) {
-    return explicit[1].toUpperCase() as ReviewVerdict;
+export function parseReviewVerdict(reply: string, markerRequired = false): ReviewVerdict {
+  const lines = reply.split(/\r?\n/);
+  let fence = "";
+  const markers: string[] = [];
+  const legacy: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^(?: {4}|\t)/.test(lines[i]!)) continue;
+    const line = lines[i]!.trim();
+    const block = /^(`{3,}|~{3,})/.exec(line);
+    if (block) {
+      if (!fence) fence = block[1]!;
+      else if (line.startsWith(fence) && /^(`+|~+)$/.test(line)) fence = "";
+      continue;
+    }
+    if (fence) continue;
+    if (/^ARB-VERDICT\b/i.test(line)) {
+      markers.push(line);
+      continue;
+    }
+    if (markerRequired) continue;
+    const label = line.replace(/^(?:[-*+]\s+|#{1,6}\s+)/, "").replace(/\*\*|__/g, "");
+    const field = /^Verdict(?:\s*:\s*(.*)|\s*)$/i.exec(label);
+    if (!field) continue;
+    let value = field[1] || "";
+    if (!value) {
+      let j = i + 1;
+      while (j < lines.length && !lines[j]!.trim()) j++;
+      value = lines[j] ?? "";
+    }
+    legacy.push(value.trim());
   }
-
-  // Fallback heuristics for legacy adversarial review replies
-  if (/\bno blockers found\b/i.test(replyText) && !/\bblocker\s*:/i.test(replyText)) {
-    return "ACCEPT";
+  if (markers.length || markerRequired) {
+    if (markers.length !== 1) return "INVALID_FORMAT";
+    const match = /^ARB-VERDICT: (ACCEPT|ACCEPT-WITH-FIXES|REJECT)$/.exec(markers[0]!);
+    return match ? match[1] as ReviewVerdict : "INVALID_FORMAT";
   }
-  if (/\bREJECT\b/.test(replyText) || /\bblocker\b/i.test(replyText)) {
-    return "REJECT";
-  }
-  if (/\bACCEPT-WITH-FIXES\b/i.test(replyText)) {
-    return "ACCEPT-WITH-FIXES";
-  }
-  if (/\bACCEPT\b/.test(replyText)) {
-    return "ACCEPT";
-  }
-  return "REJECT";
+  if (legacy.length !== 1) return "INVALID_FORMAT";
+  const match = /^(\*\*|__|`|)(ACCEPT-WITH-FIXES|ACCEPT|REJECT)\1(?:\.|\s+\(no blockers\))?$/i.exec(legacy[0]!);
+  return match ? match[2]!.toUpperCase() as ReviewVerdict : "INVALID_FORMAT";
 }
 
 export function nextReviewBriefPath(implBriefPath: string, suffixTag = "review"): string {
@@ -124,7 +149,7 @@ export function buildReviewBrief(opts: {
     "Read-only: do not modify any files in the worktree or briefs directory. If you compile or run isolated test probes, write temporary artifacts ONLY under `$TMPDIR`.",
     "",
     "Do your best to find concrete, realistic reasons to REJECT the current change.",
-    "You MUST include an explicit `- **Verdict**: ACCEPT | ACCEPT-WITH-FIXES | REJECT` line in your final output.",
+    verdictInstruction,
   ];
 
   if (reviewerProtocol) {

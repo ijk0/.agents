@@ -1,29 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { appendResultLine } from "../brief.ts";
-import { createReadOnlySandbox, type ReadOnlySandboxSpec } from "../sandbox.ts";
+import { appendResultLine, reviewSuffix } from "../brief.ts";
+import { createEngineSandbox } from "../sandbox.ts";
 import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
 
 export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
   const claudeBin = resolveExecutable("ARB_CLAUDE_BIN", "claude");
   const briefRaw = fs.readFileSync(ctx.briefPath, "utf8");
 
-  let roSandbox: ReadOnlySandboxSpec | null = null;
-  if (ctx.permissionMode === "read-only") {
-    roSandbox = createReadOnlySandbox({
-      attemptId: ctx.attemptId,
-      skillDir: ctx.skillDir,
-      worktree: ctx.worktree,
-      briefsRootDir: ctx.briefsRootDir,
-      briefPath: ctx.briefPath,
-    });
-  }
+  const sandbox = createEngineSandbox({ ...ctx, engine: "claude" });
 
   try {
     const preamble =
       ctx.permissionMode === "read-only"
-        ? `[Workspace: ${ctx.worktree}] [Mode: STRICT READ-ONLY -- write temporary compiler/test probe files ONLY under ${roSandbox!.roTmpDir}]\n\n`
+        ? `[Workspace: ${ctx.worktree}] [Mode: STRICT READ-ONLY -- write temporary compiler/test probe files ONLY under ${sandbox.roTmpDir}]\n\n`
         : `[Workspace: ${ctx.worktree}]\n\n`;
 
     const fullPrompt = `${preamble}${briefRaw}`;
@@ -62,9 +53,7 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
     delete cleanEnv.CLAUDECODE;
     delete cleanEnv.CLAUDE_CODE_SUBAGENT_MODEL;
 
-    const wrapped = roSandbox
-      ? roSandbox.wrapCommand(rawCmd, cleanEnv)
-      : { cmd: rawCmd, env: cleanEnv };
+    const wrapped = sandbox.wrapCommand(rawCmd, cleanEnv);
 
     appendResultLine(
       ctx.resultPath,
@@ -81,7 +70,8 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
         stdio: ["pipe", "pipe", "pipe"],
       });
 
-      child.stdin.write(fullPrompt);
+      if (child.pid) ctx.onSpawn?.(child.pid);
+      child.stdin.write(fullPrompt + reviewSuffix(ctx.role));
       child.stdin.end();
 
       child.stdout.on("data", (chunk: Buffer) => {
@@ -124,10 +114,10 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
           if (typeof parsed.model === "string" && parsed.model) {
             observedModel = parsed.model;
           }
-          if (parsed.modelUsage && typeof parsed.modelUsage === "object") {
+          if (!observedModel && parsed.modelUsage && typeof parsed.modelUsage === "object") {
             const usageMap = parsed.modelUsage as Record<string, Record<string, unknown>>;
             const keys = Object.keys(usageMap);
-            if (keys.length > 0) {
+            if (keys.length === 1) {
               const primaryKey = keys[0]!;
               const canonical = usageMap[primaryKey]?.canonicalModel;
               observedModel = typeof canonical === "string" ? canonical : primaryKey;
@@ -169,6 +159,6 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
       errorMessage,
     };
   } finally {
-    roSandbox?.cleanup();
+    sandbox.cleanup();
   }
 }

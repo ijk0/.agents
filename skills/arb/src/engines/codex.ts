@@ -2,10 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { appendResultLine } from "../brief.ts";
+import { createInterface } from "node:readline";
+import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
 
-function findCodexRolloutModel(sessionId: string): string | null {
+function findCodexRollout(sessionId: string): string | null {
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
   const sessionsRoot = path.join(codexHome, "sessions");
   if (!fs.existsSync(sessionsRoot)) return null;
@@ -22,20 +23,8 @@ function findCodexRolloutModel(sessionId: string): string | null {
     }
     for (const ent of entries) {
       const full = path.join(dir, ent.name);
-      if (ent.isFile() && ent.name.includes(sessionId) && ent.name.endsWith(".jsonl")) {
-        try {
-          const head = fs.readFileSync(full, "utf8").slice(0, 16384);
-          for (const ln of head.split(/\r?\n/).slice(0, 12)) {
-            if (!ln.trim().startsWith("{")) continue;
-            const obj = JSON.parse(ln) as Record<string, unknown>;
-            const payload = obj.payload as Record<string, unknown> | undefined;
-            if (payload && typeof payload.model === "string" && payload.model) {
-              return payload.model;
-            }
-          }
-        } catch {
-          return null;
-        }
+      if (ent.isFile() && ent.name.endsWith(`-${sessionId}.jsonl`)) {
+        return full;
       } else if (ent.isDirectory() && depth < 4) {
         const hit = walkNewest(full, depth + 1);
         if (hit) return hit;
@@ -45,6 +34,27 @@ function findCodexRolloutModel(sessionId: string): string | null {
   };
 
   return walkNewest(sessionsRoot, 0);
+}
+
+// A resumed session contains older turns as well. Inspect only bytes appended by
+// this invocation, and use the latest turn_context (never an embedded message).
+export async function readCodexTurnModel(file: string, offset = 0, sinceMs = 0): Promise<string | null> {
+  const stream = fs.createReadStream(file, { start: offset, encoding: "utf8" });
+  let model: string | null = null;
+  try {
+    for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
+      if (!line.includes('"turn_context"')) continue;
+      try {
+        const event = JSON.parse(line);
+        if (event.type === "turn_context" && (!sinceMs || Date.parse(event.timestamp) >= sinceMs)) {
+          model = typeof event.payload?.model === "string" ? event.payload.model : null;
+        }
+      } catch { /* a partially flushed record is not evidence */ }
+    }
+  } finally {
+    stream.destroy();
+  }
+  return model;
 }
 
 function extractTextFromContent(content: unknown): string {
@@ -78,6 +88,8 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
       ctx.model,
       "-c",
       `model_reasoning_effort="${ctx.effort}"`,
+      "-c",
+      `sandbox_mode="${ctx.permissionMode}"`,
       "--json",
       "-o",
       lastMsgFile,
@@ -193,6 +205,9 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     }
   };
 
+  const previousRollout = ctx.resumeSessionId ? findCodexRollout(ctx.resumeSessionId) : null;
+  const previousBytes = previousRollout ? fs.statSync(previousRollout).size : 0;
+  const startedAt = Date.now();
   const exitCode = await new Promise<number>((resolve, reject) => {
     const child = spawn(codexBin, args, {
       cwd: ctx.worktree,
@@ -200,7 +215,8 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    child.stdin.write(promptText);
+    if (child.pid) ctx.onSpawn?.(child.pid);
+    child.stdin.write(promptText + reviewSuffix(ctx.role));
     child.stdin.end();
 
     let stdoutBuf = "";
@@ -240,7 +256,8 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
   }
 
   if (!observedModel && engineSessionId) {
-    observedModel = findCodexRolloutModel(engineSessionId);
+    const file = findCodexRollout(engineSessionId);
+    if (file) observedModel = await readCodexTurnModel(file, file === previousRollout ? previousBytes : 0, startedAt);
   }
 
   const errorMessage =

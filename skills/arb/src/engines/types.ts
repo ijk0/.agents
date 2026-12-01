@@ -20,6 +20,8 @@ export interface EngineRunContext {
   permissionMode: PermissionMode;
   resumeSessionId?: string;
   forkSessionId?: string;
+  parentAttemptId?: string;
+  onSpawn?: (pid: number) => void;
   onSession?: (sessionId: string, observedModel?: string | null) => void;
 }
 

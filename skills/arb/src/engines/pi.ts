@@ -2,12 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { appendResultLine } from "../brief.ts";
-import { createReadOnlySandbox, type ReadOnlySandboxSpec } from "../sandbox.ts";
+import { appendResultLine, reviewSuffix } from "../brief.ts";
+import { createEngineSandbox } from "../sandbox.ts";
 import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
 
 function prepareIsolatedPiAgentDir(targetDir: string, worktree: string): void {
-  fs.mkdirSync(targetDir, { recursive: true });
+  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
   const srcAgentDir =
     process.env.ARB_PI_SOURCE_AGENT_DIR ||
     process.env.PI_CODING_AGENT_DIR ||
@@ -31,15 +31,15 @@ function prepareIsolatedPiAgentDir(targetDir: string, worktree: string): void {
   fs.writeFileSync(path.join(targetDir, "trust.json"), `${JSON.stringify(trustMap, null, 2)}\n`, "utf8");
 }
 
-function copyDirectoryFiles(srcDir: string, dstDir: string): void {
+function copyDirectoryFiles(srcDir: string, dstDir: string, legacySession?: string): void {
   if (!fs.existsSync(srcDir)) return;
   fs.mkdirSync(dstDir, { recursive: true });
   for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
     const s = path.join(srcDir, ent.name);
     const d = path.join(dstDir, ent.name);
-    if (ent.isDirectory()) {
-      copyDirectoryFiles(s, d);
-    } else if (ent.isFile()) {
+    if (ent.isDirectory() && !ent.name.startsWith("att-")) {
+      copyDirectoryFiles(s, d, legacySession);
+    } else if (ent.isFile() && (!legacySession || ent.name.endsWith(legacySession + ".jsonl"))) {
       fs.copyFileSync(s, d);
     }
   }
@@ -65,39 +65,28 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
   const piBin = resolveExecutable("ARB_PI_BIN", "pi");
   const briefRaw = fs.readFileSync(ctx.briefPath, "utf8");
 
-  let roSandbox: ReadOnlySandboxSpec | null = null;
-  let cleanupWriteAgentDir: string | null = null;
-
-  if (ctx.permissionMode === "read-only") {
-    roSandbox = createReadOnlySandbox({
-      attemptId: ctx.attemptId,
-      skillDir: ctx.skillDir,
-      worktree: ctx.worktree,
-      briefsRootDir: ctx.briefsRootDir,
-      briefPath: ctx.briefPath,
-    });
-  }
+  const sandbox = createEngineSandbox({ ...ctx, engine: "pi" });
 
   try {
-    const agentDir = roSandbox
-      ? path.join(roSandbox.roTmpDir, "pi-agent")
-      : path.join(ctx.logsDir, `pi-agent-${ctx.attemptId}`);
-    if (!roSandbox) cleanupWriteAgentDir = agentDir;
-
+    const agentDir = path.join(sandbox.roTmpDir, "pi-agent");
     prepareIsolatedPiAgentDir(agentDir, ctx.worktree);
 
-    const sessionDir = roSandbox
-      ? path.join(roSandbox.roTmpDir, "pi-sessions")
-      : ctx.piSessionsDir;
-    fs.mkdirSync(sessionDir, { recursive: true });
+    // Publish only into this attempt's archive. A reviewer must never replace
+    // another session through the host's copy-back after sandbox exit.
+    const archive = path.join(ctx.piSessionsDir, ctx.attemptId);
+    const sessionDir = path.join(sandbox.roTmpDir, "pi-sessions");
+    fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
 
-    if (roSandbox && (ctx.resumeSessionId || ctx.forkSessionId)) {
-      copyDirectoryFiles(ctx.piSessionsDir, sessionDir);
+    const sourceSession = ctx.resumeSessionId ?? ctx.forkSessionId;
+    if (ctx.parentAttemptId && sourceSession) {
+      const parent = path.join(ctx.piSessionsDir, ctx.parentAttemptId);
+      if (fs.existsSync(parent)) copyDirectoryFiles(parent, sessionDir);
+      else copyDirectoryFiles(ctx.piSessionsDir, sessionDir, sourceSession);
     }
 
     const preamble =
       ctx.permissionMode === "read-only"
-        ? `[Workspace: ${ctx.worktree}] [Mode: STRICT READ-ONLY -- write temporary compiler/test files ONLY under ${roSandbox!.roTmpDir}]\n\n`
+        ? `[Workspace: ${ctx.worktree}] [Mode: STRICT READ-ONLY -- write temporary compiler/test files ONLY under ${sandbox.roTmpDir}]\n\n`
         : `[Workspace: ${ctx.worktree}]\n\n`;
 
     const excludedTools =
@@ -130,7 +119,7 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
       rawCmd.push("--fork", ctx.forkSessionId);
     }
 
-    rawCmd.push("-p", "--", `${preamble}${briefRaw}`);
+    rawCmd.push("-p");
 
     const baseEnv: Record<string, string | undefined> = {
       ...process.env,
@@ -138,9 +127,7 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
       PI_OFFLINE: "1",
     };
 
-    const wrapped = roSandbox
-      ? roSandbox.wrapCommand(rawCmd, baseEnv)
-      : { cmd: rawCmd, env: baseEnv };
+    const wrapped = sandbox.wrapCommand(rawCmd, baseEnv);
 
     appendResultLine(
       ctx.resultPath,
@@ -230,8 +217,11 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
       const child = spawn(wrapped.cmd[0]!, wrapped.cmd.slice(1), {
         cwd: ctx.worktree,
         env: wrapped.env as NodeJS.ProcessEnv,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
       });
+      if (child.pid) ctx.onSpawn?.(child.pid);
+      child.stdin.on("error", err => { if ((err as NodeJS.ErrnoException).code !== "EPIPE") reject(err); });
+      child.stdin.end(`${preamble}${briefRaw}${reviewSuffix(ctx.role)}`);
 
       let stdoutBuf = "";
       child.stdout.on("data", (chunk: Buffer) => {
@@ -257,9 +247,7 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
     });
 
     // Archive read-only session logs back outside sandbox so --fork works later
-    if (roSandbox) {
-      copyDirectoryFiles(sessionDir, ctx.piSessionsDir);
-    }
+    copyDirectoryFiles(sessionDir, archive);
 
     const finalExit = streamErrorMessage && exitCode === 0 ? 1 : exitCode;
     const errorMessage =
@@ -280,13 +268,6 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
       errorMessage,
     };
   } finally {
-    roSandbox?.cleanup();
-    if (cleanupWriteAgentDir) {
-      try {
-        fs.rmSync(cleanupWriteAgentDir, { recursive: true, force: true });
-      } catch {
-        // Ignore cleanup failure
-      }
-    }
+    sandbox.cleanup();
   }
 }

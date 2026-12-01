@@ -1,45 +1,33 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { appendResultLine } from "../brief.ts";
+import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { parseAgyModelAndEffort } from "../config.ts";
-import { createReadOnlySandbox, type ReadOnlySandboxSpec } from "../sandbox.ts";
+import { createEngineSandbox } from "../sandbox.ts";
 import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
 
 export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
   const agyBin = resolveExecutable("ARB_AGY_BIN", "agy");
   const { slug } = parseAgyModelAndEffort(ctx.model, ctx.effort);
-  const briefRaw = fs.readFileSync(ctx.briefPath, "utf8");
 
-  let roSandbox: ReadOnlySandboxSpec | null = null;
-  if (ctx.permissionMode === "read-only") {
-    roSandbox = createReadOnlySandbox({
-      attemptId: ctx.attemptId,
-      skillDir: ctx.skillDir,
-      worktree: ctx.worktree,
-      briefsRootDir: ctx.briefsRootDir,
-      briefPath: ctx.briefPath,
-    });
-  }
+  const sandbox = createEngineSandbox({ ...ctx, engine: "agy" });
 
   try {
-    const agyLogFile = roSandbox
-      ? path.join(roSandbox.roTmpDir, "agy.log")
-      : path.join(ctx.logsDir, `${ctx.attemptId}.agy.log`);
+    const agyLogFile = path.join(sandbox.roTmpDir, "agy.log");
 
     const preamble =
       ctx.permissionMode === "read-only"
-        ? `[Workspace: ${ctx.worktree}] [Mode: STRICT READ-ONLY -- write temporary compiler/test files ONLY under ${roSandbox!.roTmpDir}]\n\n`
+        ? `[Workspace: ${ctx.worktree}] [Mode: STRICT READ-ONLY -- write temporary compiler/test files ONLY under ${sandbox.roTmpDir}]\n\n`
         : `[Workspace: ${ctx.worktree}]\n\n`;
 
-    const fullPrompt = `${preamble}${briefRaw}`;
+    const prompt = `${preamble}Read and carry out the full task brief at ${JSON.stringify(ctx.briefPath)}.${reviewSuffix(ctx.role)}`;
 
     // Never pass --effort alongside suffixed slug: agy 1.4.1 rejects mismatches
     // and can silently fall back when given base model + unsupported effort.
     const rawCmd: string[] = [
       agyBin,
       "-p",
-      fullPrompt,
+      prompt,
       "--model",
       slug,
       "--output-format",
@@ -56,9 +44,8 @@ export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResu
       rawCmd.push("--conversation", ctx.resumeSessionId);
     }
 
-    const wrapped = roSandbox
-      ? roSandbox.wrapCommand(rawCmd, process.env)
-      : { cmd: rawCmd, env: { ...process.env } };
+    const env = { ...process.env, ARB_AGY_WORKER: "1" };
+    const wrapped = sandbox.wrapCommand(rawCmd, env);
 
     appendResultLine(
       ctx.resultPath,
@@ -75,6 +62,7 @@ export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResu
         stdio: ["ignore", "pipe", "pipe"],
       });
 
+      if (child.pid) ctx.onSpawn?.(child.pid);
       child.stdout.on("data", (chunk: Buffer) => {
         stdoutChunks.push(chunk.toString("utf8"));
       });
@@ -167,6 +155,6 @@ export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResu
       errorMessage,
     };
   } finally {
-    roSandbox?.cleanup();
+    sandbox.cleanup();
   }
 }

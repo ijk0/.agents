@@ -1,11 +1,34 @@
 (version 1)
 (allow default)
-;; Enforce OS-level read-only boundary over the target repository worktree
-;; and external brief directories while permitting compiler/test probes in
-;; /private/tmp/arb-ro-*, localhost gRPC (agy), Nix store reads, and Keychain.
+;; Engines share the runtime allowances. Writers also receive the worktree.
+(deny file-write*)
+(allow file-write*
+  (subpath (param "SCRATCH"))
+  (literal "/dev/null")
+  (subpath (string-append (param "CLAUDE_STATE") "/projects"))
+  (subpath (string-append (param "CLAUDE_STATE") "/sessions"))
+  (subpath (string-append (param "CLAUDE_STATE") "/debug"))
+  (subpath (string-append (param "CLAUDE_STATE") "/shell-snapshots"))
+  (subpath (string-append (param "AGY_STATE") "/brain"))
+  (subpath (string-append (param "AGY_STATE") "/conversations"))
+  (subpath (string-append (param "AGY_STATE") "/log"))
+  (subpath (string-append (param "AGY_STATE") "/cache"))
+  (subpath (string-append (param "AGY_STATE") "/presence"))
+  (literal (string-append (param "AGY_STATE") "/conversation_summaries.db"))
+  (literal (string-append (param "AGY_STATE") "/conversation_summaries.db-wal"))
+  (literal (string-append (param "AGY_STATE") "/conversation_summaries.db-shm")))
+(if (string=? (param "MODE") "workspace-write")
+  (allow file-write*
+    (subpath (param "WORKTREE_REAL"))
+    (subpath (param "WORKTREE_DATA"))))
+(if (string=? (param "MODE") "read-only")
+  (deny file-write* (subpath (param "WORKTREE_REAL")) (subpath (param "WORKTREE_DATA"))))
 (deny file-write*
-  (subpath (param "WORKTREE_REAL"))
-  (subpath (param "WORKTREE_DATA"))
+  (subpath (string-append (param "WORKTREE_REAL") "/.git"))
+  (subpath (param "GIT_REAL"))
+  (subpath (param "GIT_DATA"))
+  (subpath (param "ARB_HOME_REAL"))
+  (subpath (param "ARB_HOME_DATA"))
   (subpath (param "BRIEFS_REAL"))
   (subpath (param "BRIEFS_DATA"))
   (subpath (param "BRIEF_PARENT_REAL"))

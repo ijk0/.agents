@@ -1,7 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+import { spawnSync } from "node:child_process";
+import { resolveWorktree } from "./tree.ts";
 
-export interface ReadOnlySandboxSpec {
+export interface EngineSandbox {
   roTmpDir: string;
   wrapCommand(cmd: string[], env: Record<string, string | undefined>): {
     cmd: string[];
@@ -17,13 +20,16 @@ function toDataVolumePath(realPath: string): string {
   return realPath;
 }
 
-export function createReadOnlySandbox(opts: {
+export function createEngineSandbox(opts: {
   attemptId: string;
+  engine: "agy" | "claude" | "pi";
+  permissionMode: "read-only" | "workspace-write";
+  arbHome: string;
   skillDir: string;
   worktree: string;
   briefsRootDir: string;
   briefPath: string;
-}): ReadOnlySandboxSpec {
+}): EngineSandbox {
   fs.mkdirSync(opts.worktree, { recursive: true });
   fs.mkdirSync(opts.briefsRootDir, { recursive: true });
   const briefParent = path.dirname(path.resolve(opts.briefPath));
@@ -31,10 +37,15 @@ export function createReadOnlySandbox(opts: {
 
   const baseTmp = fs.realpathSync("/tmp");
   const roTmpDir = path.join(baseTmp, `arb-ro-${opts.attemptId}`);
-  fs.mkdirSync(roTmpDir, { recursive: true });
+  fs.mkdirSync(roTmpDir, { mode: 0o700 });
 
   const profilePath = path.join(opts.skillDir, "src", "sandbox", "ro-probe.sb");
-  const worktreeReal = fs.realpathSync(opts.worktree);
+  const worktreeReal = resolveWorktree(opts.worktree);
+  const git = spawnSync("git", ["-C", worktreeReal, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" });
+  const commonGit = git.status === 0 ? fs.realpathSync(git.stdout.trimEnd()) : path.join(worktreeReal, ".git");
+  const arbHome = fs.realpathSync(opts.arbHome);
+  const claudeState = opts.engine === "claude" ? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude")) : roTmpDir;
+  const agyState = opts.engine === "agy" ? path.join(os.homedir(), ".gemini", "antigravity-cli") : roTmpDir;
   const briefsReal = fs.realpathSync(opts.briefsRootDir);
   const briefParentReal = fs.realpathSync(briefParent);
 
@@ -48,7 +59,15 @@ export function createReadOnlySandbox(opts: {
         "-f",
         profilePath,
         "-D",
-        `WORKTREE_REAL=${worktreeReal}`,
+        `SCRATCH=${roTmpDir}`,
+        "-D", `MODE=${opts.permissionMode}`,
+        "-D", `CLAUDE_STATE=${claudeState}`,
+        "-D", `AGY_STATE=${agyState}`,
+        "-D", `ARB_HOME_REAL=${arbHome}`,
+        "-D", `ARB_HOME_DATA=${toDataVolumePath(arbHome)}`,
+        "-D", `GIT_REAL=${commonGit}`,
+        "-D", `GIT_DATA=${toDataVolumePath(commonGit)}`,
+        "-D", `WORKTREE_REAL=${worktreeReal}`,
         "-D",
         `WORKTREE_DATA=${toDataVolumePath(worktreeReal)}`,
         "-D",
@@ -66,6 +85,7 @@ export function createReadOnlySandbox(opts: {
         env: {
           ...env,
           TMPDIR: roTmpDir,
+          ...(opts.engine === "claude" ? { CLAUDE_CODE_TMPDIR: roTmpDir } : {}),
           ARB_RO_TMPDIR: roTmpDir,
         },
       };
