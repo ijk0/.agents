@@ -31,6 +31,7 @@ import {
   appendResultLine,
   buildReviewBrief,
   deriveArtifactPaths,
+  hashFileSha256,
   nextReviewBriefPath,
 } from "./brief.ts";
 import {
@@ -395,6 +396,11 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       throw new Error(`attempt not found: ${attemptId}`);
     }
     if (!db.bindAttemptPid(attemptId, process.pid)) return 1;
+    if (attempt.brief_sha256) {
+      if (!fs.existsSync(attempt.brief_path) || hashFileSha256(attempt.brief_path) !== attempt.brief_sha256) {
+        throw new ArbGuardError("REVIEW_BRIEF_MISMATCH", `review brief changed before execution: ${attempt.brief_path}`);
+      }
+    }
     if (!attempt.live_read) {
       // Hash after the ledger reservation and before giving the engine any work.
       const start = computeTreeHash(attempt.worktree);
@@ -500,6 +506,7 @@ function launchAttempt(opts: {
   roleName: string;
   route: RoleRoute;
   briefPath: string;
+  briefSha256?: string;
   resumeFrom?: string;
   forkFrom?: string;
   important?: boolean;
@@ -526,6 +533,7 @@ function launchAttempt(opts: {
     resumeFrom: opts.resumeFrom,
     forkFrom: opts.forkFrom,
     briefPath: artifacts.briefPath,
+    briefSha256: opts.briefSha256,
     resultPath: artifacts.resultPath,
     replyPath: artifacts.replyPath,
     liveRead: opts.liveRead,
@@ -808,19 +816,39 @@ async function cmdReview(
     const isThreeWay = Boolean(flags["three-way"] || task?.required_reviews === 3);
     const isImportant = Boolean(flags.important || task?.important || isThreeWay);
 
-    // Build cold_review brief
-    const coldBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "review");
-    buildReviewBrief({
-      skillDir: ctx.skillDir,
-      implBriefPath: implArtifacts.briefPath,
-      replyPath,
-      scope,
-      extraFilePath,
-      outPath: coldBriefPath,
-      legLabel: "cold_review",
-    });
+    const explicitImplFam =
+      typeof flags["impl-family"] === "string"
+        ? (flags["impl-family"] as ModelFamily)
+        : undefined;
+    const writers = db.writerFamilies(projectSlug, taskId);
+    if (explicitImplFam) {
+      if (!["gpt", "claude", "gemini", "deepseek"].includes(explicitImplFam)) {
+        throw new ConfigValidationError(`unknown implementer family "${explicitImplFam}"`);
+      }
+      writers.add(explicitImplFam);
+    }
+    if (writers.has("other")) {
+      throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "an unidentified writer may still contribute to this tree");
+    }
+    const eligible = (model: string) => {
+      const family = classifyModelFamily(model);
+      return family !== "other" && !writers.has(family);
+    };
 
-    const coldBase = cfg.roles.cold_review!;
+    let coldBase = cfg.roles.cold_review!;
+    if (!isImportant && writers.size > 0 && !eligible(coldBase.model)) {
+      const alt = [cfg.roles.cross_review, cfg.roles.cross_review_alt].find(
+        (candidate) => candidate && eligible(candidate.model),
+      );
+      if (!alt) {
+        throw new ArbGuardError(
+          "SELF_FAMILY_REVIEW_FORBIDDEN",
+          `cold-review family must be independent of ${[...writers].join(", ")}`,
+        );
+      }
+      coldBase = alt;
+    }
+
     const coldRoute = validateRoleRoute("cold_review", {
       ...coldBase,
       effort:
@@ -841,27 +869,9 @@ async function cmdReview(
     let thirdBriefPath: string | null = null;
 
     if (isImportant) {
-      const explicitImplFam =
-        typeof flags["impl-family"] === "string"
-          ? (flags["impl-family"] as ModelFamily)
-          : undefined;
-      const writers = db.writerFamilies(projectSlug, taskId);
-      if (explicitImplFam) {
-        if (!["gpt", "claude", "gemini", "deepseek"].includes(explicitImplFam)) {
-          throw new ConfigValidationError(`unknown implementer family "${explicitImplFam}"`);
-        }
-        writers.add(explicitImplFam);
-      }
-      if (writers.has("other")) {
-        throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "an unidentified writer may still contribute to this tree");
-      }
       if (!writers.size) {
         throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "important review requires identified writers (use --impl-family for external work)");
       }
-      const eligible = (model: string) => {
-        const family = classifyModelFamily(model);
-        return family !== "other" && !writers.has(family);
-      };
       if (typeof flags["cross-model"] === "string") {
         crossRoleName = "cross_review";
         crossRoute = validateRoleRoute(crossRoleName, parseRouteShorthand(flags["cross-model"], "read-only"));
@@ -872,17 +882,6 @@ async function cmdReview(
       if (!eligible(crossRoute.model)) {
         throw new ArbGuardError("SELF_FAMILY_REVIEW_FORBIDDEN", `cross-review family must be independent of ${[...writers].join(", ")}`);
       }
-
-      crossBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "cross-review");
-      buildReviewBrief({
-        skillDir: ctx.skillDir,
-        implBriefPath: implArtifacts.briefPath,
-        replyPath,
-        scope,
-        extraFilePath,
-        outPath: crossBriefPath,
-        legLabel: `${crossRoleName}:${crossRoute.engine}:${crossRoute.model}`,
-      });
 
       if (isThreeWay) {
         thirdRoleName = crossRoleName === "cross_review" ? "cross_review_alt" : "cross_review";
@@ -900,17 +899,45 @@ async function cmdReview(
           );
         }
         thirdRoute = altCandidate;
-        thirdBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "third-review");
-        buildReviewBrief({
-          skillDir: ctx.skillDir,
-          implBriefPath: implArtifacts.briefPath,
-          replyPath,
-          scope,
-          extraFilePath,
-          outPath: thirdBriefPath,
-          legLabel: `three_way:${thirdRoute.engine}:${thirdRoute.model}`,
-        });
       }
+    }
+
+    // Build review briefs after all route & family guards pass
+    const coldBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "review");
+    buildReviewBrief({
+      skillDir: ctx.skillDir,
+      implBriefPath: implArtifacts.briefPath,
+      replyPath,
+      scope,
+      extraFilePath,
+      outPath: coldBriefPath,
+      legLabel: "cold_review",
+    });
+
+    if (crossRoleName && crossRoute) {
+      crossBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "cross-review");
+      buildReviewBrief({
+        skillDir: ctx.skillDir,
+        implBriefPath: implArtifacts.briefPath,
+        replyPath,
+        scope,
+        extraFilePath,
+        outPath: crossBriefPath,
+        legLabel: `${crossRoleName}:${crossRoute.engine}:${crossRoute.model}`,
+      });
+    }
+
+    if (thirdRoleName && thirdRoute) {
+      thirdBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "third-review");
+      buildReviewBrief({
+        skillDir: ctx.skillDir,
+        implBriefPath: implArtifacts.briefPath,
+        replyPath,
+        scope,
+        extraFilePath,
+        outPath: thirdBriefPath,
+        legLabel: `three_way:${thirdRoute.engine}:${thirdRoute.model}`,
+      });
     }
 
     if (flags["no-launch"]) {
@@ -927,42 +954,50 @@ async function cmdReview(
       return 0;
     }
 
-    const reviewRound = db.beginReview({
-      projectSlug, taskId, worktree, required: isThreeWay ? 3 : isImportant ? 2 : 1,
-      writerId: task?.latest_write_attempt_id ?? null,
-    });
-    const launched: AttemptRecord[] = [];
-    launched.push(
-      launchAttempt({
-        db,
-        skillDir: ctx.skillDir,
-        taskId,
-        worktree: runDir,
-        reviewRound,
-        roleName: "cold_review",
+    const plannedLegs: {
+      role: string;
+      route: RoleRoute;
+      briefPath: string;
+      briefSha256: string;
+      important: boolean;
+    }[] = [
+      {
+        role: "cold_review",
         route: coldRoute,
         briefPath: coldBriefPath,
+        briefSha256: hashFileSha256(coldBriefPath),
         important: isImportant,
-      }),
-    );
-
+      },
+    ];
     if (crossRoleName && crossRoute && crossBriefPath) {
-      launched.push(
-        launchAttempt({
-          db,
-          skillDir: ctx.skillDir,
-          taskId,
-          worktree: runDir,
-          reviewRound,
-          roleName: crossRoleName,
-          route: crossRoute,
-          briefPath: crossBriefPath,
-          important: true,
-        }),
-      );
+      plannedLegs.push({
+        role: crossRoleName,
+        route: crossRoute,
+        briefPath: crossBriefPath,
+        briefSha256: hashFileSha256(crossBriefPath),
+        important: true,
+      });
+    }
+    if (thirdRoleName && thirdRoute && thirdBriefPath) {
+      plannedLegs.push({
+        role: thirdRoleName,
+        route: thirdRoute,
+        briefPath: thirdBriefPath,
+        briefSha256: hashFileSha256(thirdBriefPath),
+        important: true,
+      });
     }
 
-    if (thirdRoleName && thirdRoute && thirdBriefPath) {
+    const reviewRound = db.beginReview({
+      projectSlug,
+      taskId,
+      worktree,
+      required: isThreeWay ? 3 : isImportant ? 2 : 1,
+      writerId: task?.latest_write_attempt_id ?? null,
+      legs: plannedLegs,
+    });
+    const launched: AttemptRecord[] = [];
+    for (const leg of plannedLegs) {
       launched.push(
         launchAttempt({
           db,
@@ -970,10 +1005,11 @@ async function cmdReview(
           taskId,
           worktree: runDir,
           reviewRound,
-          roleName: thirdRoleName,
-          route: thirdRoute,
-          briefPath: thirdBriefPath,
-          important: true,
+          roleName: leg.role,
+          route: leg.route,
+          briefPath: leg.briefPath,
+          briefSha256: leg.briefSha256,
+          important: leg.important,
         }),
       );
     }

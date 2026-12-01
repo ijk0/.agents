@@ -1,7 +1,17 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
 export type ReviewVerdict = "ACCEPT" | "ACCEPT-WITH-FIXES" | "REJECT" | "INVALID_FORMAT";
+
+export function hashFileSha256(filePath: string): string {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+export function canonicalBriefPath(filePath: string): string {
+  const abs = path.resolve(filePath);
+  return fs.existsSync(abs) ? fs.realpathSync(abs) : abs;
+}
 
 export const verdictInstruction = "End with exactly one plain line beginning ARB-VERDICT: followed by one of ACCEPT, ACCEPT-WITH-FIXES, or REJECT. Put explanations on separate lines.";
 
