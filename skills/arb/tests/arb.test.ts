@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
-import { hashFileSha256, parseReviewVerdict } from "../src/brief.ts";
+import { buildReviewBrief, hashFileSha256, parseReviewVerdict } from "../src/brief.ts";
 import { ArbDatabase } from "../src/db.ts";
-import { claudeProjectSlug } from "../src/sandbox.ts";
+import { claudeProjectSlug, createEngineSandbox } from "../src/sandbox.ts";
 import { computeTreeHash, computeProjectSlug, resolveWorktree } from "../src/tree.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
@@ -106,6 +106,10 @@ const outFile = outIdx >= 0 ? args[outIdx + 1] : "";
 const modelIdx = args.indexOf("-m");
 const requestedModel = modelIdx >= 0 ? args[modelIdx + 1] : "gpt-6.2-sol";
 const mode = process.env.MOCK_CODEX_BEHAVIOR || "ok";
+const candidateDir = process.env.ARB_WORKSPACE;
+if (!candidateDir || fs.realpathSync(process.cwd()) === fs.realpathSync(candidateDir)) throw new Error("Codex bootstrap used the candidate project");
+// Emulate a shell tool invocation with the explicit candidate workdir.
+process.chdir(candidateDir);
 if (mode === "dirty_cancel") {
   fs.writeFileSync("app.txt", "partial-write");
   await Bun.sleep(60_000);
@@ -116,6 +120,13 @@ if (mode === "detached_child") {
   await Bun.sleep(60_000);
 }
 if (mode === "wait_for_cancel") await Bun.sleep(60_000);
+if (mode === "orphan_fixture") {
+  const helper = Bun.spawn(["/bin/sleep", "15"], {stdout:"ignore",stderr:"ignore",stdin:"ignore"});
+  helper.unref();
+  fs.writeFileSync(process.env.MEMBER_PID_FILE, String(helper.pid));
+  for (let i = 0; i < 200 && !fs.existsSync(process.env.MEMBER_PID_FILE + ".release"); i++) await Bun.sleep(25);
+  process.exit(0);
+}
 
 if (mode === "sleep") {
   await Bun.sleep(600);
@@ -131,7 +142,8 @@ fs.mkdirSync(dir, { recursive: true });
 const log = path.join(dir, "rollout-mock-" + sessionId + ".jsonl");
 if (!fs.existsSync(log)) fs.writeFileSync(log, JSON.stringify({type: "session_meta", payload: {padding:"x".repeat(30000)}}) + "\\n");
 if (mode !== "missing_model" && mode !== "write_missing_model") fs.appendFileSync(log, JSON.stringify({type: "turn_context", timestamp: new Date().toISOString(), payload: {model: reportedModel}}) + "\\n");
-if (args[1] === "resume" && !args.includes('sandbox_mode="' + process.env.EXPECT_SANDBOX + '"')) process.exit(9);
+if (args[1] === "resume" && (!args.includes('default_permissions="arb-worker"') ||
+    !args.some(a => a.includes(JSON.stringify(candidateDir) + '="' + (process.env.EXPECT_SANDBOX === "read-only" ? "read" : "write") + '"')))) process.exit(9);
 
 
 const reply = mode === "empty"
@@ -222,6 +234,13 @@ if (process.env.EXPECT_PROTECTED) {
   }
 }
 const canonical = process.env.MOCK_CLAUDE_OBSERVED || (model === "sonnet" ? "claude-sonnet-5-5" : model);
+if (process.env.CLAUDE_ROOT_TURN) {
+  console.log(JSON.stringify({level:"info",message:"fixture starting"}));
+  console.log(JSON.stringify({type:"assistant",session_id:sessId,parent_tool_use_id:"toolu_child",
+    message:{role:"assistant",model:"claude-haiku-4"}}));
+  console.log(JSON.stringify({type:"assistant",session_id:sessId,parent_tool_use_id:null,
+    message:{role:"assistant",model:process.env.CLAUDE_ROOT_TURN}}));
+}
 const reply = process.env.MOCK_REPLY || "ARB-VERDICT: ACCEPT\\nOfficial Sonnet 5.5 max review clean.";
 console.log(JSON.stringify({
   type: "result",
@@ -361,6 +380,172 @@ afterEach(() => {
 
 describe("arb adjudication and worker lifecycle", () => {
 
+  test("a fix retains the original contract, attached input and task-wide required gate", () => {
+    const args = taskArgs("repair");
+    const rootBrief = args[3]!;
+    const attachment = path.join(arbHome, "briefs", "contract.md");
+    fs.writeFileSync(rootBrief, "# Original scope\n## Contract Table\nPreserve all supported inputs.");
+    fs.writeFileSync(attachment, "Acceptance invariant 735");
+    checked(["run","--role","implement","--input-file",attachment,...args]);
+    const required = ["gate","--task","repair","--required","--","/bin/sh","-c","test -f writer-output.txt"];
+    expect(runArb(required).status).toBe(1);
+    checked(["reject",...args,"--subsystem","fixture","--kind","missing","--note","missing output"]);
+    expect(runArb(["review","--no-launch",...args]).stderr).toContain("TASK_REJECTED");
+    fs.writeFileSync(attachment, "Later edit 789");
+    fs.writeFileSync(rootBrief, "Replaced public brief");
+    const fix = path.join(path.dirname(rootBrief), "fix.md");
+    fs.writeFileSync(fix, "## Scoped repair\nCreate the required output.");
+    const next = ["--task","repair","--brief",fix,"-C",repoDir];
+    checked(["run","--role","debug_fix",...next],{PROBE_WRITER:"1",EXPECT_PROTECTED:"[]"});
+    const preview = JSON.parse(checked(["review","--no-launch","--json",...next]).stdout);
+    const packet = fs.readFileSync(preview.reviewBriefs[0],"utf8");
+    for (const expected of ["## Contract Table","## Scoped repair","Acceptance invariant 735"]) expect(packet).toContain(expected);
+    for (const outdated of ["Later edit 789","Replaced public brief"]) expect(packet).not.toContain(outdated);
+    checked(["review",...next]);
+    checked(["gate",...next,"--","/usr/bin/true"]);
+    expect(runArb(["accept",...next]).stderr).toContain("MISSING_FRESH_GATE");
+    checked(required);
+    checked(["accept",...next]);
+  }, 20_000);
+
+  test("reviewer protocol loads from a sibling installation and fails visibly when absent", () => {
+    const skillDir = path.join(tempRoot,"skills","arb");
+    fs.mkdirSync(skillDir,{recursive:true});
+    const input = taskArgs()[3]!;
+    const opts = {skillDir,implBriefPath:input,replyPath:input,scope:"candidate",
+      outPath:path.join(tempRoot,"review.md"),legLabel:"cold_review"};
+    expect(() => buildReviewBrief(opts)).toThrow("MISSING_REVIEWER_PROTOCOL");
+    const reviewer = path.join(tempRoot,"skills","reviewer");
+    fs.mkdirSync(reviewer);
+    fs.writeFileSync(path.join(reviewer,"SKILL.md"),"Confirm the named contract.");
+    buildReviewBrief(opts);
+    expect(fs.readFileSync(opts.outPath,"utf8")).toContain("Confirm the named contract.");
+  });
+
+  test.skipIf(process.platform !== "darwin")("Seatbelt admits the selected brief and denies ledger reads and external signal permission", () => {
+    const args = taskArgs("permissions");
+    const file = path.join(arbHome,"private-fixture.txt");
+    fs.writeFileSync(file,"private");
+    for (const permissionMode of ["read-only","workspace-write"] as const) {
+      const sandbox = createEngineSandbox({attemptId:"att-"+crypto.randomUUID(),engine:"pi",permissionMode,
+        arbHome,skillDir:SKILL_DIR,worktree:repoDir,briefsRootDir:path.join(arbHome,"briefs"),briefPath:args[3]!});
+      try {
+        // Signal zero queries permission without delivering a signal to the test process.
+        const code = 'const fs=require("node:fs"); fs.readFileSync(process.argv[1]); ' +
+          'for(const check of [()=>fs.readFileSync(process.argv[2]),()=>process.kill(process.ppid,0)]) ' +
+          '{try{check();console.log("allowed")}catch(e){console.log(e.code)}}';
+        const wrapped = sandbox.wrapCommand([process.execPath,"-e",code,args[3]!,file],process.env);
+        const result = spawnSync(wrapped.cmd[0]!,wrapped.cmd.slice(1),{env:wrapped.env,cwd:repoDir,encoding:"utf8"});
+        expect(result.status,result.stderr).toBe(0);
+        expect(result.stdout.trim().split("\n")).toEqual(["EPERM","EPERM"]);
+      } finally { sandbox.cleanup(); }
+    }
+  });
+
+  test("ignored and tracked inputs are checked before dispatch and again at acceptance", () => {
+    const args = taskArgs();
+    fs.writeFileSync(path.join(repoDir,".gitignore"),"compiler-mode\n");
+    const mode = path.join(repoDir,"compiler-mode");
+    fs.writeFileSync(mode,"one");
+    checked(["run","--role","implement",...args]);
+    fs.writeFileSync(mode,"two");
+    expect(runArb(["review","--no-launch",...args]).stderr).toContain("INPUT_DRIFT");
+    expect(runArb(["gate",...args,"--","true"]).stderr).toContain("INPUT_DRIFT");
+    fs.writeFileSync(mode,"one");
+    checked(["review",...args]);
+    checked(["gate",...args,"--","true"]);
+    fs.writeFileSync(mode,"two");
+    expect(runArb(["accept",...args]).stderr).toContain("INPUT_DRIFT");
+    fs.writeFileSync(mode,"one");
+    checked(["accept",...args]);
+    fs.appendFileSync(path.join(repoDir,"app.txt"),"different working bytes");
+    expect(runArb(["review","--no-launch",...args]).stderr).toContain("TREE_HASH_DRIFT");
+    expect(runArb(["gate",...args,"--","true"]).stderr).toContain("TREE_HASH_DRIFT");
+  }, 15_000);
+
+  test("worktree-wide author attribution survives a task switch and releases a restored baseline", () => {
+    const a = taskArgs("task-a"), b = taskArgs("task-b");
+    checked(["run","--role","implement",...a],{MOCK_CODEX_BEHAVIOR:"write_file"});
+    checked(["run","--role","debug_fix",...b],{PROBE_WRITER:"1",EXPECT_PROTECTED:"[]"});
+    const legs = JSON.parse(checked(["review","--json",...b]).stdout).attempts;
+    expect(legs[0].model_family).toBe("gemini");
+    fs.writeFileSync(path.join(repoDir,"app.txt"),"v1\n");
+    fs.unlinkSync(path.join(repoDir,"writer-output.txt"));
+    checked(["run","--role","debug_fix",...b]);
+    expect(JSON.parse(checked(["review","--json",...b]).stdout).attempts[0].model_family).toBe("gpt");
+    const unknown = runArb(["run","--role","implement",...b],{MOCK_CODEX_BEHAVIOR:"write_missing_model"});
+    expect(unknown.status).toBe(4);
+    checked(["run","--role","debug_fix",...b],{PROBE_WRITER:"1",EXPECT_PROTECTED:"[]"});
+    expect(runArb(["review","--no-launch",...b]).stderr).toContain("UNKNOWN_WRITER_FAMILY");
+    fs.writeFileSync(path.join(repoDir,"app.txt"),"v1\n");
+    fs.unlinkSync(path.join(repoDir,"writer-output.txt"));
+    checked(["run","--role","debug_fix",...b]);
+    checked(["review","--important",...b]);
+  }, 25_000);
+
+  test("gate runs a user tool with declared dependencies, detects change and times out its command", () => {
+    const args = taskArgs();
+    const deps = path.join(tempRoot, "toolchain-data");
+    fs.mkdirSync(deps);
+    const setting = path.join(deps,"value");
+    fs.writeFileSync(setting,"one\n");
+    const tool = path.join(mockBinDir,"checker");
+    writeExecutable(tool,'#!/bin/sh\ncat "$1"\n');
+    checked(["run","--role","implement",...args]);
+    checked(["review",...args]);
+    const gate = ["gate",...args,"--json","--read-dir",deps,"--",tool,setting];
+    const first = JSON.parse(checked(gate).stdout);
+    expect(fs.readFileSync(first.gate.log_path,"utf8")).toBe("one\n");
+    fs.writeFileSync(setting,"two\n");
+    expect(runArb(["accept",...args]).stderr).toContain("MISSING_FRESH_GATE");
+    checked(gate);
+    checked(["accept",...args]);
+    const timeout = runArb(["gate",...args,"--timeout","0.1","--","/bin/sleep","5"]);
+    expect(timeout.status,timeout.stderr).toBe(124);
+    const helper = runArb(["gate",...args,"--timeout","0.4","--","/bin/sh","-c","/bin/sleep 4 >/dev/null 2>&1 &"]);
+    expect(helper.status,helper.stderr).toBe(124);
+    checked(["gate",...args,"--","true"]);
+  }, 15_000);
+
+  test("unknown writer with a surviving session can be cancelled after both parents exit", async () => {
+    const args = taskArgs(), marker = path.join(tempRoot,"helper-pid");
+    const row = JSON.parse(checked(["run","--role","implement","--detach","--json",...args],
+      {MOCK_CODEX_BEHAVIOR:"orphan_fixture",MEMBER_PID_FILE:marker}).stdout);
+    try {
+      const deadline = Date.now()+7000;
+      while (!fs.existsSync(marker) && Date.now()<deadline) await Bun.sleep(25);
+      expect(fs.existsSync(marker)).toBe(true);
+      expect(runArb(["reject",...args,"--kind","case","--subsystem","fixture","--note","active writer"]).stderr).toContain("WRITE_LOCKED");
+      process.kill(row.pid,"SIGKILL");
+      fs.writeFileSync(marker+".release","done");
+      const db = new Database(path.join(arbHome,"state.db"),{readonly:true});
+      try {
+        const {engine_pid} = db.query("SELECT engine_pid FROM attempts WHERE attempt_id=?").get(row.attempt_id) as {engine_pid:number};
+        while (spawnSync("/bin/ps",["-p",String(engine_pid)]).status === 0 && Date.now()<deadline) await Bun.sleep(25);
+        expect(spawnSync("/bin/ps",["-p",String(engine_pid)]).status).not.toBe(0);
+      } finally { db.close(); }
+      expect(runArb(["gate",...args,"--","true"]).stderr).toContain("WRITE_LOCKED");
+      checked(["cancel",row.attempt_id]);
+      expect(spawnSync("/bin/ps",["-p",fs.readFileSync(marker,"utf8")]).status).not.toBe(0);
+      checked(["run","--role","implement",...args]);
+    } finally {
+      runArb(["cancel",row.attempt_id]);
+    }
+  }, 20_000);
+
+  test("wait timeout optionally cancels and invalid timeouts never dispatch", () => {
+    const args = taskArgs();
+    expect(runArb(["run","--role","implement","--timeout","zzz",...args]).stderr).toContain("INVALID_TIMEOUT");
+    expect(JSON.parse(checked(["status","--json",...args]).stdout).attempts).toHaveLength(0);
+    const row = JSON.parse(checked(["run","--role","implement","--detach","--json",...args],{MOCK_CODEX_BEHAVIOR:"wait_for_cancel"}).stdout);
+    try {
+      expect(runArb(["wait",row.attempt_id,"--timeout","0.1"]).status).toBe(124);
+      expect(runArb(["gate",...args,"--","true"]).stderr).toContain("WRITE_LOCKED");
+      expect(runArb(["wait",row.attempt_id,"--timeout","0.1","--kill-on-timeout"]).status).toBe(124);
+      checked(["gate",...args,"--","true"]);
+    } finally { runArb(["cancel",row.attempt_id]); }
+  }, 15_000);
+
   test("Pi records the backend identity and rejects fallback or unfinished output", () => {
     const args = ["run", "--role", "explore", "--engine", "pi", "--model", "relay/gpt-6.2-astra", "--json", ...taskArgs()];
     const control = JSON.parse(checked(args).stdout).attempts[0];
@@ -439,6 +624,10 @@ describe("arb adjudication and worker lifecycle", () => {
     try {
       expect(runArb(["gate","--task","parent","-C",repoDir,"--","true"]).stderr).toContain("WRITE_LOCKED");
     } finally { checked(["cancel",child.attempt_id]); }
+    checked(["run","--role","implement",...args,"-C",sub], {MOCK_CODEX_BEHAVIOR:"write_file"});
+    const parent = taskArgs("parent");
+    checked(["run","--role","debug_fix",...parent],{PROBE_WRITER:"1",EXPECT_PROTECTED:"[]"});
+    expect(JSON.parse(checked(["review","--json",...parent]).stdout).attempts[0].model_family).toBe("gemini");
     runGit(repoDir,["submodule","deinit","-f","lib"]);
     expect(()=>computeTreeHash(repoDir,true)).toThrow("SUBMODULE_UNAVAILABLE");
   }, 20000);
@@ -446,7 +635,8 @@ describe("arb adjudication and worker lifecycle", () => {
   test("important review requires two families and enforces the registered effort on retry", () => {
     const args = taskArgs();
     checked(["run","--role","debug_fix",...args]);
-    expect(runArb(["review","--important","--cross-model","codex-astra-max",...args]).stderr).toContain("SELF_FAMILY_REVIEW_FORBIDDEN");
+    const swapped=JSON.parse(checked(["review","--important","--cross-model","codex-astra-max","--json",...args]).stdout).attempts;
+    expect(swapped.map((leg:{model_family:string})=>leg.model_family)).toEqual(["claude","gpt"]);
     const legs = JSON.parse(checked(["review","--important","--json",...args]).stdout).attempts;
     expect(new Set(legs.map((leg: {model_family:string})=>leg.model_family)).size).toBe(2);
     const cold=legs[0];
@@ -492,11 +682,10 @@ describe("arb adjudication and worker lifecycle", () => {
     fs.mkdirSync(path.join(repoDir, "build"));
     checked(["run","--role","implement",...args]);
     checked(["review",...args]);
-    const command = ["gate", ...args, "--required", "--", "test", "-f", "build/check-ready"];
+    const command = ["gate", ...args, "--required", "--", "sh", "-c", "test -f build/check-ready || { touch build/check-ready; exit 1; }"];
     expect(runArb(command).status).toBe(1);
     checked(["gate",...args,"--","true"]);
     expect(runArb(["accept",...args]).stderr).toContain("MISSING_FRESH_GATE");
-    fs.writeFileSync(path.join(repoDir,"build","check-ready"), "");
     checked(command);
     checked(["accept",...args]);
   },15000);
@@ -623,11 +812,16 @@ describe("arb adjudication and worker lifecycle", () => {
     expect(accept().stderr).toContain("REVIEW_NOT_ACCEPTED");
     checked(["review", ...args]);
     expect(accept().stderr).toContain("UNRESOLVED_REVIEW");
-    checked(["resolve-review", JSON.parse(dissent.stdout).attempts[0].attempt_id, "--note", "Host checked the fixture and resolved the finding"]);
+    const dissentId = JSON.parse(dissent.stdout).attempts[0].attempt_id;
+    const ruling = "Host checked the fixture and resolved the finding";
+    expect(runArb(["resolve-review", dissentId, "--task", "another-task", "--note", ruling]).stderr).toContain("RULING_SCOPE_MISMATCH");
+    checked(["resolve-review", dissentId, "--task", "audit", "-C", repoDir, "--note", ruling]);
+    expect(runArb(["resolve-review", dissentId, "--note", "another ruling"]).stderr).toContain("DECISION_CONFLICT");
     expect(gate("false").status).toBe(1);
     expect(accept().stderr).toContain("MISSING_FRESH_GATE");
     expect(gate("true").status).toBe(0);
     expect(accept().status).toBe(0);
+    expect(JSON.parse(checked(["accept","--json",...args]).stdout).hostRulings[0]).toMatchObject({attempt_id:dissentId,note:ruling});
     const reject = ["reject", ...args, "--subsystem", "gate", "--kind", "drift", "--note", "regression"];
     checked(reject);
     expect(accept().stderr).toContain("TASK_REJECTED");
@@ -666,8 +860,8 @@ describe("arb adjudication and worker lifecycle", () => {
 
   test("three-way rejection survives a retry and cross review excludes all contributing families", () => {
     const args = taskArgs();
-    checked(["run", "--role", "debug_fix", ...args]);
-    checked(["run", "--role", "implement", ...args]);
+    checked(["run", "--role", "debug_fix", ...args], {PROBE_WRITER:"1",EXPECT_PROTECTED:"[]"});
+    checked(["run", "--role", "implement", ...args], {MOCK_CODEX_BEHAVIOR:"write_file"});
     const rev = checked(["review", "--three-way", "--json", ...args], { MOCK_AGY_REPLY: "ARB-VERDICT: REJECT" });
     expect(JSON.parse(rev.stdout).attempts.map((a: any) => a.model_family)).toEqual(["gpt", "gemini", "claude"]);
     checked(["gate", ...args, "--", "true"]);
@@ -774,7 +968,10 @@ describe("arb adjudication and worker lifecycle", () => {
 
   test("all native writer adapters allow source edits and protect arb state and shared Git", () => {
     const args = taskArgs();
-    const paths = [path.join(arbHome, "state.db"), args[3]!, path.join(repoDir, ".git", "HEAD")];
+    const sub = path.join(repoDir,"pkg");
+    fs.mkdirSync(sub);
+    const paths = [path.join(arbHome, "state.db"), args[3]!, path.join(repoDir, ".git", "HEAD"),
+      path.join(sub,".git"), path.join(sub,".mcp.json"),path.join(repoDir,".claude")];
     const env = { PROBE_WRITER: "1", EXPECT_PROTECTED: JSON.stringify(paths) };
     for (const [engine, model] of [["claude", "claude-sonnet-5-5"], ["agy", "gemini-4-neon"], ["pi", "openai/gpt-6.2-sol"]]) {
       checked(["run", "--role", "debug_fix", "--engine", engine!, "--model", model!, ...args], env);
@@ -979,14 +1176,14 @@ exec /usr/bin/git "$@"
 
     // 3. When Claude implements, 1-leg review keeps cold_review on GPT; when both Claude and GPT write, it routes to Gemini
     const cArgs = taskArgs("claude-first");
-    checked(["run", "--role", "debug_fix", ...cArgs]);
+    checked(["run", "--role", "debug_fix", ...cArgs], {PROBE_WRITER:"1",EXPECT_PROTECTED:"[]"});
     const cRev = JSON.parse(checked(["review", "--json", ...cArgs]).stdout).attempts;
     expect(cRev).toHaveLength(1);
     expect(cRev[0].model_family).toBe("gpt");
     checked(["gate", ...cArgs, "--", "true"]);
     checked(["accept", ...cArgs]);
 
-    checked(["run", "--role", "implement", ...cArgs]);
+    checked(["run", "--role", "implement", ...cArgs], {MOCK_CODEX_BEHAVIOR:"write_file"});
     const bothRev = JSON.parse(checked(["review", "--json", ...cArgs]).stdout).attempts;
     expect(bothRev).toHaveLength(1);
     expect(bothRev[0].model_family).toBe("gemini");
@@ -1025,6 +1222,12 @@ exec /usr/bin/git "$@"
     const ambiguous = { EXTRA_CLAUDE_USAGE: "1" };
     expect(runArb(["run", "--role", "debug", ...args], ambiguous).status).toBe(4);
     checked(["run", "--role", "debug", ...args], { ...ambiguous, EXPLICIT_CLAUDE_MODEL: "claude-sonnet-5-5" });
+    const primary = JSON.parse(checked(["run","--role","debug","--json",...args], {
+      ...ambiguous, CLAUDE_ROOT_TURN:"claude-sonnet-5-5", ANTHROPIC_BASE_URL:"http://127.0.0.1:8181/fixture?ephemeral=1",
+    }).stdout).attempts[0];
+    expect(primary.observed_model).toBe("claude-sonnet-5-5");
+    expect(JSON.parse(primary.model_evidence).endpointOrigin).toBe("http://127.0.0.1:8181");
+    expect(runArb(["run","--role","debug",...args],{...ambiguous,CLAUDE_ROOT_TURN:"claude-haiku-4"}).status).toBe(4);
   }, 15_000);
 
   test("background agy hooks opt out and large briefs stay off engine argv", () => {
@@ -1369,7 +1572,7 @@ describe("arb pure-CLI control plane & 4 hard fault probes", () => {
     expect(cleanRev.status).toBe(0);
 
     const reportCheck = ["gate", "--task", "W4", "-C", repoDir, "--expect-reports", "1",
-      "--", "sh", "-c", 'if test -f build/run-report; then touch "$1"; fi', "fixture", xmlFile];
+      "--", "sh", "-c", 'if test -f build/run-report; then touch "$1"; else touch build/run-report; fi', "fixture", xmlFile];
     const staleGate = runArb(reportCheck);
     expect(staleGate.status).toBe(1);
     expect(staleGate.stderr).toContain("STALE_TEST_REPORT");
@@ -1380,7 +1583,6 @@ describe("arb pure-CLI control plane & 4 hard fault probes", () => {
     expect(prematureAccept.stderr).toContain("MISSING_FRESH_GATE");
 
     // Fresh gate that updates TEST-AppTest.xml mtime -> passes, then accept succeeds!
-    fs.writeFileSync(path.join(repoDir, "build", "run-report"), "");
     const freshGate = runArb(reportCheck);
     expect(freshGate.status).toBe(0);
 

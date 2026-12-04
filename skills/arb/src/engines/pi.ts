@@ -7,7 +7,7 @@ import { createEngineSandbox } from "../sandbox.ts";
 import { verifyModelMatch } from "../db.ts";
 import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
 
-function prepareIsolatedPiAgentDir(targetDir: string, worktree: string): void {
+function prepareIsolatedPiAgentDir(targetDir: string): void {
   fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
   const srcAgentDir =
     process.env.ARB_PI_SOURCE_AGENT_DIR ||
@@ -24,12 +24,6 @@ function prepareIsolatedPiAgentDir(targetDir: string, worktree: string): void {
     }
   }
 
-  const realWorktree = fs.realpathSync(worktree);
-  const trustMap: Record<string, string> = {
-    [worktree]: "trusted",
-    [realWorktree]: "trusted",
-  };
-  fs.writeFileSync(path.join(targetDir, "trust.json"), `${JSON.stringify(trustMap, null, 2)}\n`, "utf8");
 }
 
 function copyDirectoryFiles(srcDir: string, dstDir: string, legacySession?: string): void {
@@ -70,7 +64,7 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
 
   try {
     const agentDir = path.join(sandbox.roTmpDir, "pi-agent");
-    prepareIsolatedPiAgentDir(agentDir, ctx.worktree);
+    prepareIsolatedPiAgentDir(agentDir);
 
     // Publish only into this attempt's archive. A reviewer must never replace
     // another session through the host's copy-back after sandbox exit.
@@ -106,7 +100,10 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
       ctx.effort,
       "--mode",
       "json",
-      "--approve",
+      "--no-approve",
+      "--no-extensions",
+      "--no-mcp",
+      "--no-context-files",
       "--no-skills",
       "--exclude-tools",
       excludedTools,

@@ -1,13 +1,13 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
-import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+import { endpointOrigin, resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+import { codexRuntime } from "./codex-runtime.ts";
+import { workerEnvironment } from "../sandbox.ts";
 
-function findCodexRollout(sessionId: string): string | null {
-  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+function findCodexRollout(sessionId: string, codexHome: string): string | null {
   const sessionsRoot = path.join(codexHome, "sessions");
   if (!fs.existsSync(sessionsRoot)) return null;
 
@@ -71,7 +71,15 @@ function extractTextFromContent(content: unknown): string {
 
 export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
   const codexBin = resolveExecutable("ARB_CODEX_BIN", "codex");
-  const promptText = fs.readFileSync(ctx.briefPath, "utf8");
+  const runtime = codexRuntime(ctx);
+  const sourceSession = ctx.resumeSessionId ?? ctx.forkSessionId;
+  if (runtime.legacyParent && sourceSession) {
+    const old = findCodexRollout(sourceSession, runtime.source);
+    if (!old) throw new Error("MISSING_SESSION_ARCHIVE: no matching historical Codex rollout");
+    const dest = path.join(runtime.home,path.relative(runtime.source,old));
+    fs.mkdirSync(path.dirname(dest),{recursive:true}); fs.copyFileSync(old,dest);
+  }
+  const promptText = `Candidate working directory: ${JSON.stringify(ctx.worktree)}. Use this directory as the workdir of repository tools.\n\n` + fs.readFileSync(ctx.briefPath, "utf8");
   const lastMsgFile = path.join(ctx.logsDir, `${ctx.attemptId}.codex-last.md`);
   try {
     fs.rmSync(lastMsgFile, { force: true });
@@ -88,8 +96,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
       ctx.model,
       "-c",
       `model_reasoning_effort="${ctx.effort}"`,
-      "-c",
-      `sandbox_mode="${ctx.permissionMode}"`,
+      ...runtime.args,
       "--json",
       "-o",
       lastMsgFile,
@@ -104,8 +111,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
       ctx.model,
       "-c",
       `model_reasoning_effort="${ctx.effort}"`,
-      "-c",
-      `sandbox_mode="${ctx.permissionMode}"`,
+      ...runtime.args,
       "--json",
       "-o",
       lastMsgFile,
@@ -116,9 +122,8 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     args = [
       "exec",
       "-C",
-      ctx.worktree,
-      "-s",
-      ctx.permissionMode,
+      runtime.cwd,
+      ...runtime.args,
       "-m",
       ctx.model,
       "-c",
@@ -216,13 +221,13 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     }
   };
 
-  const previousRollout = ctx.resumeSessionId ? findCodexRollout(ctx.resumeSessionId) : null;
+  const previousRollout = ctx.resumeSessionId ? findCodexRollout(ctx.resumeSessionId,runtime.home) : null;
   const previousBytes = previousRollout ? fs.statSync(previousRollout).size : 0;
   const startedAt = Date.now();
   const exitCode = await new Promise<number>((resolve, reject) => {
     const child = spawn(codexBin, args, {
-      cwd: ctx.worktree,
-      env: process.env,
+      cwd: runtime.cwd,
+      env: {...workerEnvironment(process.env), CODEX_HOME:runtime.home, TMPDIR:runtime.scratch, ARB_ACTIVE_WORKER:"1", ARB_WORKSPACE:ctx.worktree},
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -268,7 +273,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
   }
 
   if (!observedModel && engineSessionId) {
-    const file = findCodexRollout(engineSessionId);
+    const file = findCodexRollout(engineSessionId,runtime.home);
     if (file) observedModel = await readCodexTurnModel(file, file === previousRollout ? previousBytes : 0, startedAt);
   }
 
@@ -282,6 +287,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     replyText,
     engineSessionId,
     observedModel,
+    modelEvidence: {provider:runtime.provider, model:ctx.model, responseModel:observedModel, endpointOrigin:endpointOrigin(runtime.endpoint)},
     errorMessage,
   };
 }

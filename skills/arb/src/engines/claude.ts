@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { createEngineSandbox } from "../sandbox.ts";
-import { parseFinalObject, resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+import { endpointOrigin, parseFinalObject, resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+import { verifyModelMatch } from "../db.ts";
 
 export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
   const claudeBin = resolveExecutable("ARB_CLAUDE_BIN", "claude");
@@ -30,8 +31,12 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
       "--effort",
       ctx.effort,
       "--output-format",
-      "json",
+      "stream-json",
+      "--verbose",
       "--disable-slash-commands",
+      "--safe-mode",
+      "--setting-sources", "user",
+      "--strict-mcp-config",
       "--dangerously-skip-permissions",
       "--add-dir",
       path.dirname(ctx.originalBriefPath ?? ctx.briefPath),
@@ -41,7 +46,7 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
       // Disallow file-mutation tools in Claude Code while keeping Bash open for
       // in-memory compiler/test probes; ro-probe.sb enforces OS-level EPERM on
       // any Bash attempt to write inside the worktree or briefs directory.
-      rawCmd.push("--disallowedTools", "Edit,Write,NotebookEdit");
+      rawCmd.push("--disallowedTools", "Edit,Write,NotebookEdit,Agent,Task");
     }
 
     if (ctx.resumeSessionId) {
@@ -54,7 +59,7 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
 
     // Clear CLAUDECODE and CLAUDE_CODE_SUBAGENT_MODEL so nested invocations never
     // inherit subagent model overrides or interactive nesting guards.
-    const cleanEnv: Record<string, string | undefined> = { ...process.env };
+    const cleanEnv: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
     delete cleanEnv.CLAUDECODE;
     delete cleanEnv.CLAUDE_CODE_SUBAGENT_MODEL;
 
@@ -105,13 +110,23 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
 
     if (stdoutText) {
         try {
-          const parsed = parseFinalObject(stdoutText);
+          const turns: {sid: unknown; model: string}[] = [];
+          const parsed = parseFinalObject(stdoutText, item => item.type === "result", item => {
+            const message = item.message as {role?: string; model?: string} | undefined;
+            if (item.type === "assistant" && item.parent_tool_use_id === null &&
+                message?.role === "assistant" && typeof message.model === "string") {
+              turns.push({sid:item.session_id, model:message.model});
+            }
+          });
           if (typeof parsed.session_id === "string" && parsed.session_id) {
             engineSessionId = parsed.session_id;
           }
           if (typeof parsed.model === "string" && parsed.model) {
             observedModel = parsed.model;
           }
+          const models = turns.filter(t => t.sid === engineSessionId).map(t => t.model);
+          if (observedModel) models.push(observedModel);
+          if (models.length) observedModel = models.find(m => !verifyModelMatch("claude",ctx.model,ctx.effort,m).ok) ?? models.at(-1)!;
           if (!observedModel && parsed.modelUsage && typeof parsed.modelUsage === "object") {
             const usageMap = parsed.modelUsage as Record<string, Record<string, unknown>>;
             const keys = Object.keys(usageMap);
@@ -152,6 +167,8 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
       replyText,
       engineSessionId,
       observedModel,
+      modelEvidence: {provider:"claude-cli", model:ctx.model, responseModel:observedModel,
+        endpointOrigin:endpointOrigin(cleanEnv.ANTHROPIC_BASE_URL)},
       errorMessage,
     };
   } finally {

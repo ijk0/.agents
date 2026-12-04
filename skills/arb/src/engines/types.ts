@@ -31,23 +31,51 @@ export interface EngineRunResult {
   replyText: string;
   engineSessionId?: string | null;
   observedModel?: string | null;
-  modelEvidence?: { provider: string; model: string; responseModel: string | null };
+  modelEvidence?: { provider: string; model: string; responseModel: string | null; endpointOrigin?: string };
   errorMessage?: string | null;
 }
 
-/** Single JSON result with optional plain diagnostic lines around it. */
-export function parseFinalObject(output: string): Record<string, unknown> {
-  const lines = output.trim().split(/\r?\n/);
-  const first = lines.findIndex(line => line.trimStart().startsWith("{"));
-  let last = lines.length - 1;
-  while (last >= first && last >= 0 && !lines[last]!.trimEnd().endsWith("}")) {
-    if (/^\s*[{[]/.test(lines[last]!)) throw new Error("truncated engine result");
-    last--;
-  }
-  if (first < 0 || last < first) throw new Error("missing engine result");
-  return JSON.parse(lines.slice(first, last + 1).join("\n")) as Record<string, unknown>;
+// Persist the configured route, without credentials, paths or query strings.
+export function endpointOrigin(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) ? url.origin : "custom";
+  } catch { return "custom"; }
 }
 
+/** Parse complete JSON records, preserving failure on a truncated final envelope. */
+export function parseFinalObject(
+  output: string, terminal: (record: Record<string, unknown>) => boolean,
+  observe?: (record: Record<string, unknown>) => void,
+): Record<string, unknown> {
+  let result: Record<string, unknown> | undefined;
+  let buffer: string[] = [];
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  for (const line of output.split(/\r?\n/)) {
+    if (!buffer.length && !line.trimStart().startsWith("{")) continue;
+    buffer.push(line);
+    for (const ch of line) {
+      if (escaped) { escaped = false; continue; }
+      if (quoted && ch === "\\") { escaped = true; continue; }
+      if (ch === '"') quoted = !quoted;
+      if (quoted) continue;
+      if (ch === "{") depth++;
+      if (ch === "}") depth--;
+    }
+    if (depth > 0) continue;
+    const record = JSON.parse(buffer.join("\n")) as Record<string, unknown>;
+    buffer = [];
+    if (terminal(record)) {
+      if (result) throw new Error("conflicting engine results");
+      result = record;
+    } else if (!result) observe?.(record);
+  }
+  if (buffer.length || !result) throw new Error("missing or truncated engine result");
+  return result;
+}
 export function resolveExecutable(envOverrideKey: string, binName: string): string {
   const override = process.env[envOverrideKey];
   if (override && override.trim()) {

@@ -41,3 +41,25 @@ export function birthStamp(pid: number): string | null {
   });
   return ps.status === 0 ? ps.stdout.trim().split(/\s+/).join(" ") : null;
 }
+
+// An independent, recorded member preserves session identity if the worker and
+// engine both die before the controller has observed their helpers.
+export async function witnessSession(leader: number): Promise<void> {
+  while (true) {
+    try { process.kill(leader, 0); }
+    catch { break; }
+    await Bun.sleep(250);
+  }
+  while (attemptProcesses(leader, []).some(member => member.pid !== process.pid)) await Bun.sleep(250);
+}
+
+// Keep a trusted session leader until all same-session helpers exit. A timeout
+// can still identify the group after a short-lived test runner exits first.
+export async function superviseGate(cwd: string, argv: string[]): Promise<number> {
+  if ((await Bun.stdin.text()) !== "ready\n") return 1;
+  if (argv[0] !== "/usr/bin/sandbox-exec") throw new Error("missing gate sandbox");
+  const command = Bun.spawn(argv, { cwd, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+  const code = await command.exited;
+  while (attemptProcesses(process.pid, []).some(member => member.pid !== process.pid)) await Bun.sleep(100);
+  return code;
+}

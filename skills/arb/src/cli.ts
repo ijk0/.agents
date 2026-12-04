@@ -54,7 +54,9 @@ import {
   readQuotaCache,
   resolveActive5hBucketId,
 } from "./quota.ts";
-import { computeProjectSlug, computeTreeHash, containsPath, reviewBase, resolveWorktree } from "./tree.ts";
+import { captureTree, computeProjectSlug, computeTreeHash, containsPath, reviewBase, resolveWorktree } from "./tree.ts";
+import { ignoredInputs } from "./inputs.ts";
+import { superviseGate, witnessSession } from "./process-tree.ts";
 import { runAgyEngine } from "./engines/agy.ts";
 import { runClaudeEngine } from "./engines/claude.ts";
 import { runCodexEngine } from "./engines/codex.ts";
@@ -83,7 +85,7 @@ ${h("Usage:")}
   ${c("arb quota")} [--json]
   ${c("arb handoff")} [codex-astra|codex-sol|claude-opus|...] [-C <dir>] [--no-launch] [--print-cmd] [--json]
 
-  ${c("arb run")} --role <role> --brief <file.md> [--task <id>] [-C <dir>] [--codex | --fallback-codex]
+  ${c("arb run")} --role <role> --brief <file.md> [--input-file <text-file>]... [--task <id>] [-C <dir>] [--codex | --fallback-codex]
           [--engine <codex|claude|agy|pi>] [--model <id>] [--effort <tier>]
           [--resume <attempt-id> | --fork <attempt-id>] [--live] [--important] [--detach] [--json]
 
@@ -93,14 +95,14 @@ ${h("Usage:")}
              [--cross-model <engine:model[@effort]>] [--no-launch] [--detach] [--json]
 
   ${c("arb cancel")} <attempt-id> [--json]
-  ${c("arb wait")} <attempt-id...> [--timeout <sec>] [--json]
+  ${c("arb wait")} <attempt-id...> [--timeout <sec>] [--kill-on-timeout] [--json]
   ${c("arb status")} [--task <id>] [-C <dir>] [--all] [--json]
   ${c("arb reconcile")} [-C <dir>] [--all] [--abandon-dead] [--json]
 
-  ${c("arb gate")} --task <id> [-C <dir>] [--required] [--output-dir <ignored-dir>]... [--report-dir <dir>] [--expect-reports <N>] -- <command...>
+  ${c("arb gate")} --task <id> [-C <dir>] [--required] [--timeout <sec>] [--read-dir <dependency>]... [--output-dir <ignored-dir>]... [--report-dir <dir>] [--expect-reports <N>] -- <command...>
   ${c("arb accept")} --task <id> [-C <dir>] [--important] [--json]
   ${c("arb reject")} --task <id> [-C <dir>] --subsystem <name> --kind <kind> --note <text> [--decision-id <id>]
-  ${c("arb resolve-review")} <dissenting-attempt-id> --note <host-ruling>
+  ${c("arb resolve-review")} <dissenting-attempt-id> --note <host-ruling> [--task <id>] [-C <dir>]
   ${c("arb reset-stop")} --task <id> [-C <dir>]
 `;
   process.stdout.write(text);
@@ -111,11 +113,15 @@ function parseFlags(argv: string[]): {
   flags: Record<string, string | boolean>;
   passthrough: string[];
   outputDirs: string[];
+  readDirs: string[];
+  inputFiles: string[];
 } {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
   let passthrough: string[] = [];
   const outputDirs: string[] = [];
+  const readDirs: string[] = [];
+  const inputFiles: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -134,10 +140,10 @@ function parseFlags(argv: string[]): {
       flags.help = true;
       continue;
     }
-    if (arg === "--output-dir" || arg.startsWith("--output-dir=")) {
-      const dir = arg === "--output-dir" ? argv[++i] : arg.slice("--output-dir=".length);
-      if (!dir || dir.startsWith("--")) throw new Error("--output-dir requires a directory");
-      outputDirs.push(dir);
+    if (/^--(?:read-dir|output-dir|input-file)(?:=|$)/.test(arg)) {
+      const dir = arg.includes("=") ? arg.slice(arg.indexOf("=")+1) : argv[++i];
+      if (!dir || dir.startsWith("--")) throw new Error(arg + " requires a path");
+      (arg.startsWith("--read-dir") ? readDirs : arg.startsWith("--input-file") ? inputFiles : outputDirs).push(dir);
       continue;
     }
     if (arg.startsWith("--")) {
@@ -150,6 +156,7 @@ function parseFlags(argv: string[]): {
       const booleanFlags = new Set([
         "json",
         "detach",
+        "kill-on-timeout",
         "live",
         "foreground",
         "important",
@@ -183,7 +190,7 @@ function parseFlags(argv: string[]): {
     positionals.push(arg);
   }
 
-  return { positionals, flags, passthrough, outputDirs };
+  return { positionals, flags, passthrough, outputDirs, readDirs, inputFiles };
 }
 
 function inferTaskIdFromBrief(briefPath: string): string {
@@ -400,6 +407,7 @@ async function cmdHost(
 async function executeWorkerInProcess(attemptId: string, skillDir: string): Promise<number> {
   const paths = ensureArbDirs();
   const db = new ArbDatabase(paths.arbHome);
+  let witness: number | undefined;
   try {
     const attempt = db.getAttempt(attemptId);
     if (!attempt) {
@@ -407,12 +415,24 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
     }
     if (!db.bindAttemptPid(attemptId, process.pid)) return 1;
     const writer = attempt.permission_mode === "workspace-write";
-    const input = writer || attempt.review_round ? db.frozenBrief(attempt) : attempt.brief_path;
+    if (writer) {
+      const guard = spawn(process.execPath, [path.join(skillDir,"bin/arb"), "_witness", String(process.pid)], {stdio:"ignore"});
+      witness = guard.pid;
+      if (!witness) throw new Error("unable to start the worker session witness");
+      db.registerWitness(attemptId,witness);
+      guard.unref();
+    }
+    const input = attempt.brief_sha256 ? db.frozenBrief(attempt) : attempt.brief_path;
     if (!attempt.live_read) {
       // Hash after the ledger reservation and before giving the engine any work.
-      const start = computeTreeHash(attempt.worktree, !!attempt.review_round);
+      const tree = captureTree(attempt.worktree, !!attempt.review_round);
+      if (writer || attempt.review_round) {
+        const ignored = tree.git ? ignoredInputs(attempt.worktree, tree.submodules) : {};
+        if (writer) db.startWriter(attempt, tree, ignored);
+        else db.checkReviewCandidate(attempt, tree, ignored);
+      }
       const ready = db.db.query("UPDATE attempts SET start_tree_hash=?, base_rev=? WHERE attempt_id=? AND status='running' AND cancel_requested=0")
-        .run(start, writer ? reviewBase(attempt.worktree) : null, attemptId);
+        .run(tree.hash, writer ? reviewBase(attempt.worktree) : null, attemptId);
       if (!ready.changes) return 1;
     }
 
@@ -464,8 +484,10 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       res = await runPiEngine(engineCtx);
     }
 
-    if (writer) await db.waitForWriterChildren(attempt);
-    const endTreeHash = attempt.live_read ? "" : computeTreeHash(attempt.worktree, !!attempt.review_round);
+    if (writer) await db.waitForWriterChildren(attempt, witness);
+    const end = attempt.live_read ? null : captureTree(attempt.worktree, !!attempt.review_round);
+    const inputs = end?.git && (writer || attempt.review_round) ? ignoredInputs(attempt.worktree, end.submodules) : {};
+    if (attempt.review_round && end) db.checkReviewCandidate(attempt, end, inputs);
     const finalized = db.finalizeAttempt({
       attemptId: attempt.attempt_id,
       exitCode: res.exitCode,
@@ -474,7 +496,8 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       modelEvidence: res.modelEvidence,
       engineSessionId: res.engineSessionId,
       errorMessage: res.errorMessage,
-      endTreeHash,
+      endTreeHash: end?.hash ?? "",
+      ...(writer && end ? db.writerEvidence(attempt, end, inputs) : {}),
     });
 
     appendResultLine(
@@ -490,15 +513,21 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
     const msg = err instanceof Error ? err.message : String(err);
     const attempt = db.getAttempt(attemptId);
     if (attempt) {
-      if (attempt.permission_mode === "workspace-write") await db.waitForWriterChildren(attempt);
+      if (attempt.permission_mode === "workspace-write") await db.waitForWriterChildren(attempt, witness);
       let endTree = "";
-      try { endTree = computeTreeHash(attempt.worktree); } catch { /* preserve the unknown final tree */ }
+      let evidence = {};
+      try {
+        const tree = captureTree(attempt.worktree);
+        endTree = tree.hash;
+        if (attempt.permission_mode === "workspace-write") evidence = db.writerEvidence(attempt, tree, tree.git ? ignoredInputs(attempt.worktree, tree.submodules) : {});
+      } catch { /* preserve unknown contributions */ }
       db.finalizeAttempt({
         attemptId,
         exitCode: 1,
         replyText: "",
         errorMessage: msg,
         endTreeHash: endTree,
+        ...evidence,
       });
       appendResultLine(attempt.result_path, `[arb] worker fatal error: ${msg}`);
     }
@@ -517,6 +546,7 @@ function launchAttempt(opts: {
   route: RoleRoute;
   briefPath: string;
   briefSha256?: string;
+  inputFiles?: string[];
   resumeFrom?: string;
   forkFrom?: string;
   important?: boolean;
@@ -550,6 +580,7 @@ function launchAttempt(opts: {
     forkFrom: opts.forkFrom,
     briefPath: artifacts.briefPath,
     briefSha256: opts.briefSha256,
+    inputFiles: opts.inputFiles,
     resultPath: artifacts.resultPath,
     replyPath: artifacts.replyPath,
     liveRead: opts.liveRead,
@@ -577,8 +608,8 @@ function launchAttempt(opts: {
 
   const arbEntrypoint = path.join(opts.skillDir, "bin", "arb");
   const child = spawn(process.execPath, [arbEntrypoint, "_worker", attempt.attempt_id], {
-    cwd: realWorktree,
-    env: process.env,
+    cwd: "/",
+    env: { ...process.env, ARB_HOME: opts.db.arbHome },
     detached: true,
     stdio: "ignore",
   });
@@ -591,9 +622,19 @@ function launchAttempt(opts: {
   return opts.db.getAttempt(attempt.attempt_id)!;
 }
 
+function timeoutSeconds(value: string | boolean | undefined): number {
+  if (value === undefined) return 3600;
+  const seconds = typeof value === "string" ? Number(value) : NaN;
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    throw new ArbGuardError("INVALID_TIMEOUT", "--timeout requires a positive number of seconds");
+  }
+  return seconds;
+}
+
 async function waitForAttempts(opts: {
   attemptIds: string[];
   timeoutSec: number;
+  killOnTimeout?: boolean;
   asJson: boolean;
 }): Promise<number> {
   const deadline = Date.now() + opts.timeoutSec * 1000;
@@ -639,10 +680,15 @@ async function waitForAttempts(opts: {
       }
 
       if (Date.now() >= deadline) {
-        process.stderr.write(
-          `[arb] wait timed out after ${opts.timeoutSec}s (worker continues detached; re-run: arb wait ${opts.attemptIds.join(" ")})\n`,
-        );
-        return 2;
+        if (opts.killOnTimeout) {
+          for (const row of refreshed.filter(r => r.status === "running" || r.status === "unknown")) {
+            await db.cancel(row.attempt_id);
+          }
+          process.stderr.write(`[arb] wait timed out after ${opts.timeoutSec}s; cancellation completed\n`);
+        } else {
+          process.stderr.write(`[arb] wait timed out after ${opts.timeoutSec}s; resume with arb wait ${opts.attemptIds.join(" ")}\n`);
+        }
+        return 124;
       }
 
       await Bun.sleep(200);
@@ -656,6 +702,7 @@ async function cmdRun(
   positionals: string[],
   flags: Record<string, string | boolean>,
   ctx: CliContext,
+  inputFiles: string[],
 ): Promise<number> {
   const cfg = loadConfig();
   const briefArg = (typeof flags.brief === "string" ? flags.brief : positionals[0]) || "";
@@ -758,6 +805,7 @@ async function cmdRun(
       route: validatedRoute,
       liveRead: Boolean(flags.live),
       briefPath: briefArg,
+      inputFiles,
       resumeFrom,
       forkFrom,
       important: Boolean(flags.important),
@@ -785,7 +833,8 @@ async function cmdRun(
 
   return await waitForAttempts({
     attemptIds: [launched.attempt_id],
-    timeoutSec: typeof flags.timeout === "string" ? Number(flags.timeout) : 3600,
+    timeoutSec: timeoutSeconds(flags.timeout),
+    killOnTimeout: Boolean(flags["kill-on-timeout"]),
     asJson: Boolean(flags.json),
   });
 }
@@ -816,28 +865,38 @@ async function cmdReview(
   const db = new ArbDatabase();
   try {
     const task = db.getTask(projectSlug, taskId);
+    if (task?.status === "stopped" || task?.status === "rejected") {
+      throw new ArbGuardError("TASK_REJECTED", "complete the required fix before launching review");
+    }
     const writer = task?.latest_write_attempt_id ? db.getAttempt(task.latest_write_attempt_id) : null;
     if (writer && writer.brief_path !== implArtifacts.briefPath) {
       throw new ArbGuardError("BRIEF_MISMATCH", `latest implementation used ${writer.brief_path}`);
     }
     const isThreeWay = Boolean(flags["three-way"] || task?.required_reviews === 3);
     const reviewInput = writer ? db.frozenBrief(writer) : implArtifacts.briefPath;
+    const root = db.rootWriter(projectSlug, taskId);
+    const rootBriefPath = root ? db.frozenBrief(root) : undefined;
     const replyPath = writer ? db.rawReplyBackupPath(writer.attempt_id) :
       typeof flags.reply === "string" ? path.resolve(flags.reply) : implArtifacts.replyPath;
     if (writer && typeof flags.reply === "string" && hashFileSha256(flags.reply) !== hashFileSha256(replyPath)) {
       throw new ArbGuardError("REPLY_MISMATCH", "the supplied reply differs from the writer's recorded conclusion");
     }
-    const base = typeof flags.base === "string" ? flags.base : writer?.base_rev || reviewBase(worktree);
-    const scope = typeof flags.scope === "string" ? flags.scope : base
+    const base = root?.base_rev || writer?.base_rev || (typeof flags.base === "string" ? flags.base : reviewBase(worktree));
+    const fullScope = base
       ? `From the repository root inspect git diff ${base} and git ls-files --others --exclude-standard. Include staged, unstaged, untracked and checked-out submodule changes recursively.`
       : "Inspect the files in the full candidate directory against the original requirements.";
+    const scope = [fullScope, typeof flags.base === "string" && flags.base !== base ? "Additional comparison: " + flags.base : "",
+      typeof flags.scope === "string" ? flags.scope : ""].filter(Boolean).join("\n");
     const isImportant = Boolean(flags.important || task?.important || isThreeWay);
 
     const explicitImplFam =
       typeof flags["impl-family"] === "string"
         ? (flags["impl-family"] as ModelFamily)
         : undefined;
-    const writers = db.writerFamilies(projectSlug, taskId);
+    const tree = captureTree(worktree,true);
+    const inputs = tree.git ? ignoredInputs(worktree,tree.submodules) : {};
+    if (writer) db.assertCandidate(writer,tree,inputs,true);
+    const writers = db.writerFamilies(projectSlug, taskId, tree, inputs);
     if (explicitImplFam) {
       if (!["gpt", "claude", "gemini", "deepseek"].includes(explicitImplFam)) {
         throw new ConfigValidationError(`unknown implementer family "${explicitImplFam}"`);
@@ -866,6 +925,29 @@ async function cmdReview(
       coldBase = alt;
     }
 
+    // Keep the configured cold route when a legal independent cross leg exists.
+    // Otherwise try a different cold family and put the independent route on cross.
+    let crossChoice: RoleRoute | undefined;
+    let crossName: "cross_review" | "cross_review_alt" = "cross_review";
+    let thirdChoice: RoleRoute | undefined;
+    if (isImportant) {
+      if (!writers.size) throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "important review requires identified writers");
+      const routes = [coldBase, cfg.roles.cross_review!, cfg.roles.cross_review_alt!];
+      const crossOptions = typeof flags["cross-model"] === "string"
+        ? [parseRouteShorthand(flags["cross-model"], "read-only")]
+        : [routes[1]!, routes[2]!, routes[0]!];
+      outer: for (const cold of routes) for (const cross of crossOptions) {
+        const coldFamily = classifyModelFamily(cold.model);
+        const crossFamily = classifyModelFamily(cross.model);
+        if (coldFamily === "other" || !eligible(cross.model) || coldFamily === crossFamily) continue;
+        const third = routes.find(route => ![coldFamily, crossFamily, "other"].includes(classifyModelFamily(route.model)));
+        if (isThreeWay && !third) continue;
+        coldBase = cold; crossChoice = cross; thirdChoice = isThreeWay ? third : undefined;
+        crossName = cross === cfg.roles.cross_review_alt ? "cross_review_alt" : "cross_review";
+        break outer;
+      }
+      if (!crossChoice) throw new ArbGuardError("SELF_FAMILY_REVIEW_FORBIDDEN", "no configured pair satisfies reviewer independence");
+    }
     const coldRoute = validateRoleRoute("cold_review", {
       ...coldBase,
       effort:
@@ -877,54 +959,18 @@ async function cmdReview(
       sandbox: "read-only",
     });
 
-    let crossRoleName: "cross_review" | "cross_review_alt" | null = null;
-    let crossRoute: RoleRoute | null = null;
+    const crossRoleName = crossChoice ? crossName : null;
+    const crossRoute = crossChoice && crossRoleName ? validateRoleRoute(crossRoleName, {...crossChoice, sandbox:"read-only"}) : null;
     let crossBriefPath: string | null = null;
-
-    let thirdRoleName: "cross_review" | "cross_review_alt" | null = null;
-    let thirdRoute: RoleRoute | null = null;
+    const thirdRoleName = thirdChoice ? (crossName === "cross_review" ? "cross_review_alt" : "cross_review") : null;
+    const thirdRoute = thirdChoice && thirdRoleName ? validateRoleRoute(thirdRoleName, {...thirdChoice,sandbox:"read-only"}) : null;
     let thirdBriefPath: string | null = null;
-
-    if (isImportant) {
-      const eligibleCross = (model: string) => eligible(model) && classifyModelFamily(model) !== classifyModelFamily(coldRoute.model);
-      if (!writers.size) {
-        throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "important review requires identified writers (use --impl-family for external work)");
-      }
-      if (typeof flags["cross-model"] === "string") {
-        crossRoleName = "cross_review";
-        crossRoute = validateRoleRoute(crossRoleName, parseRouteShorthand(flags["cross-model"], "read-only"));
-      } else {
-        crossRoleName = eligibleCross(cfg.roles.cross_review!.model) ? "cross_review" : "cross_review_alt";
-        crossRoute = validateRoleRoute(crossRoleName, { ...cfg.roles[crossRoleName]!, sandbox: "read-only" });
-      }
-      if (!eligibleCross(crossRoute.model)) {
-        throw new ArbGuardError("SELF_FAMILY_REVIEW_FORBIDDEN", `cross-review family must be independent of ${[...writers].join(", ")}`);
-      }
-
-      if (isThreeWay) {
-        thirdRoleName = crossRoleName === "cross_review" ? "cross_review_alt" : "cross_review";
-        const altCandidate = validateRoleRoute(thirdRoleName, {
-          ...cfg.roles[thirdRoleName]!,
-          sandbox: "read-only",
-        });
-        const coldFam = classifyModelFamily(coldRoute.model);
-        const crossFam = classifyModelFamily(crossRoute.model);
-        const thirdFam = classifyModelFamily(altCandidate.model);
-        if ([coldFam, crossFam, thirdFam].includes("other") || new Set([coldFam, crossFam, thirdFam]).size !== 3) {
-          throw new ArbGuardError(
-            "SELF_FAMILY_REVIEW_FORBIDDEN",
-            `--three-way requires 3 distinct model families, got cold=${coldFam}, cross=${crossFam}, third=${thirdFam}`,
-          );
-        }
-        thirdRoute = altCandidate;
-      }
-    }
-
     // Build review briefs after all route & family guards pass
     const coldBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "review");
     buildReviewBrief({
       skillDir: ctx.skillDir,
       implBriefPath: reviewInput,
+      rootBriefPath,
       replyPath,
       scope,
       extraFilePath,
@@ -937,6 +983,7 @@ async function cmdReview(
       buildReviewBrief({
         skillDir: ctx.skillDir,
         implBriefPath: reviewInput,
+        rootBriefPath,
         replyPath,
         scope,
         extraFilePath,
@@ -950,6 +997,7 @@ async function cmdReview(
       buildReviewBrief({
         skillDir: ctx.skillDir,
         implBriefPath: reviewInput,
+        rootBriefPath,
         replyPath,
         scope,
         extraFilePath,
@@ -1047,7 +1095,8 @@ async function cmdReview(
 
     return await waitForAttempts({
       attemptIds: launched.map((a) => a.attempt_id),
-      timeoutSec: typeof flags.timeout === "string" ? Number(flags.timeout) : 3600,
+      timeoutSec: timeoutSeconds(flags.timeout),
+      killOnTimeout: Boolean(flags["kill-on-timeout"]),
       asJson: Boolean(flags.json),
     });
   } finally {
@@ -1123,7 +1172,7 @@ function cmdReconcile(flags: Record<string, string | boolean>): number {
   }
 }
 
-async function cmdGate(flags: Record<string, string | boolean>, passthrough: string[], outputDirs: string[]): Promise<number> {
+async function cmdGate(flags: Record<string, string | boolean>, passthrough: string[], outputDirs: string[], readDirs: string[]): Promise<number> {
   const taskId = typeof flags.task === "string" ? flags.task : "";
   if (!taskId) {
     throw new Error(
@@ -1145,6 +1194,8 @@ async function cmdGate(flags: Record<string, string | boolean>, passthrough: str
       reportDir,
       expectReports,
       outputDirs,
+      readDirs,
+      timeoutSec: flags.timeout === undefined ? undefined : timeoutSeconds(flags.timeout),
       required: Boolean(flags.required),
     });
 
@@ -1162,7 +1213,7 @@ async function cmdGate(flags: Record<string, string | boolean>, passthrough: str
       }
     }
 
-    return gate.status === "passed" ? 0 : 1;
+    return gate.status === "passed" ? 0 : gate.exit_code === 124 ? 124 : 1;
   } finally {
     db.close();
   }
@@ -1189,7 +1240,7 @@ function cmdAccept(flags: Record<string, string | boolean>): number {
       process.stdout.write(`${JSON.stringify({ status: "accepted", ...res }, null, 2)}\n`);
     } else {
       process.stdout.write(
-        `${style.boldGreen("[arb] ACCEPTED")} task=${style.bold(taskId)} tree=${style.cyan(res.treeHash.slice(0, 12))} cold_review=${res.coldReviewId}${res.crossReviewId ? ` cross_review=${res.crossReviewId}` : ""} gate=${res.gateId}\n`,
+        `${style.boldGreen("[arb] ACCEPTED")} task=${style.bold(taskId)} tree=${style.cyan(res.treeHash.slice(0, 12))} cold_review=${res.coldReviewId}${res.crossReviewId ? ` cross_review=${res.crossReviewId}` : ""} gate=${res.gateId} host_rulings=${res.hostRulings.length}\n`,
       );
     }
     return 0;
@@ -1403,13 +1454,24 @@ async function cmdHandoff(
 
 export async function main(argv: string[], ctx: CliContext): Promise<number> {
   try {
+    if (process.env.ARB_ACTIVE_WORKER === "1") {
+      if (argv[0] === "hook") { process.stdout.write("{}\n"); return 0; }
+      throw new ArbGuardError("NESTED_WORKER", "dispatch and adjudication belong to the host");
+    }
     if (argv[0] === "_worker") {
       const attemptId = argv[1];
       if (!attemptId) throw new Error("_worker requires attempt_id");
       return await executeWorkerInProcess(attemptId, ctx.skillDir);
     }
+    if (argv[0] === "_witness") {
+      const leader = Number(argv[1]);
+      if (!Number.isSafeInteger(leader) || leader <= 1) throw new Error("invalid session leader");
+      await witnessSession(leader);
+      return 0;
+    }
+    if (argv[0] === "_gate-command") return await superviseGate(argv[1]!, argv.slice(2));
 
-    const { positionals, flags, passthrough, outputDirs } = parseFlags(argv);
+    const { positionals, flags, passthrough, outputDirs, readDirs, inputFiles } = parseFlags(argv);
     if (flags["no-color"]) {
       process.env.ARB_NO_COLOR = "1";
     } else if (flags.color) {
@@ -1422,6 +1484,11 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
 
     const sub = positionals[0] || "config";
     const rest = positionals.slice(1);
+    if (sub !== "run" && inputFiles.length) throw new Error("--input-file applies to arb run");
+    if (sub === "run" || sub === "review" || sub === "wait") {
+      timeoutSeconds(flags.timeout);
+      if (flags.detach && flags["kill-on-timeout"]) throw new Error("--kill-on-timeout requires a foreground wait");
+    }
 
     switch (sub) {
       case "config":
@@ -1437,7 +1504,7 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
       case "host":
         return await cmdHost(rest, flags, passthrough);
       case "run":
-        return await cmdRun(rest, flags, ctx);
+        return await cmdRun(rest, flags, ctx, inputFiles);
       case "review":
         return await cmdReview(rest, flags, ctx);
       case "cancel": {
@@ -1453,7 +1520,8 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
         if (rest.length === 0) throw new Error("usage: arb wait <attempt-id...>");
         return await waitForAttempts({
           attemptIds: rest,
-          timeoutSec: typeof flags.timeout === "string" ? Number(flags.timeout) : 3600,
+          timeoutSec: timeoutSeconds(flags.timeout),
+          killOnTimeout: Boolean(flags["kill-on-timeout"]),
           asJson: Boolean(flags.json),
         });
       case "status":
@@ -1461,7 +1529,7 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
       case "reconcile":
         return cmdReconcile(flags);
       case "gate":
-        return await cmdGate(flags, passthrough, outputDirs);
+        return await cmdGate(flags, passthrough, outputDirs, readDirs);
       case "accept":
         return cmdAccept(flags);
       case "reject":
@@ -1469,7 +1537,11 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
       case "resolve-review": {
         if (rest.length !== 1 || typeof flags.note !== "string") throw new Error("usage: arb resolve-review <attempt-id> --note <ruling>");
         const db = new ArbDatabase();
-        try { db.resolveReview(rest[0]!, flags.note); return 0; } finally { db.close(); }
+        try {
+          db.resolveReview(rest[0]!, flags.note, typeof flags.task === "string" ? flags.task : undefined,
+            typeof flags.C === "string" ? computeProjectSlug(resolveWorktree(flags.C)) : undefined);
+          return 0;
+        } finally { db.close(); }
       }
       case "reset-stop":
         return cmdResetStop(flags);

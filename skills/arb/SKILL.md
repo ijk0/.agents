@@ -1,11 +1,11 @@
 ---
 name: arb
-description: "Use Arbiter for multi-step engineering tasks that need delegated implementation, independent model-family review, host tests and a recorded acceptance decision. The arb CLI coordinates Codex, Claude Code, Antigravity and Pi."
+description: "Use Arbiter from the host session for multi-step repository work that needs delegated implementation, independent model-family review, host tests and recorded acceptance. Workers complete their assigned brief directly."
 ---
 
 # `arb`: Multi-Engine Orchestration & Cross-Family Adjudication
 
-The main session is the **Arbiter**: it plans, decomposes, writes briefs, dispatches bounded tasks through `arb`, runs host gates, reads `.reply.md` summaries, and adjudicates (`arb accept` / `arb reject`). **Never flood the main context with raw diffs, whole-file dumps, or build logs**, and **never let an implementer model family approve its own important changes**.
+The main session is the **Arbiter**: it plans, decomposes, writes briefs, dispatches bounded tasks through `arb`, runs host gates, reads `.reply.md` summaries, and adjudicates (`arb accept` / `arb reject`). **Never flood the main context with raw diffs, whole-file dumps, or build logs**, and **require an independent cross-family approval for important changes**.
 
 ## 1. CLI Quick Reference
 
@@ -43,13 +43,13 @@ arb run --role implement --task <task-id> --fork <readonly-attempt-id> --brief <
 arb review --task <task-id> --brief <impl-brief.md> -C <repo> [--important | --three-way] [--base <rev>] [--extra-file <probes.md>]
 
 # Wait, inspect ledger, or reconcile after session compaction / disconnect
-arb wait <attempt-id...>
+arb wait <attempt-id...> [--timeout <seconds>] [--kill-on-timeout]
 arb cancel <attempt-id>
 arb status [-C <repo>] [--task <task-id>] [--json]
 arb reconcile [-C <repo>] [--abandon-dead]
 
 # Host build/test gate and deterministic tree_hash acceptance / stop-rule rejection
-arb gate --task <task-id> -C <repo> [--required] [--output-dir <ignored-dir>] [--report-dir <dir>] [--expect-reports <N>] -- <executable> [args...]
+arb gate --task <task-id> -C <repo> [--required] [--timeout <seconds>] [--read-dir <dependency>] [--output-dir <ignored-dir>] [--report-dir <dir>] [--expect-reports <N>] -- <executable> [args...]
 # For a compound command use, for example, -- sh -c 'bun run build && bun test'
 arb accept --task <task-id> -C <repo> [--important]
 arb reject --task <task-id> -C <repo> --subsystem <name> --kind <defect-kind> --note "<summary>" [--decision-id <id>]
@@ -74,10 +74,10 @@ arb resolve-review <dissenting-attempt-id> --note "<host evidence and ruling>"
 | `implement_fast` | `agy:gemini-4-neon-xhigh` | `codex-sol-high` | `agy-hydrogen-xhigh`, `pi-deepseek-flash` | `workspace-write` |
 | `debug` | `claude:claude-sonnet-5-5@max` | `codex-astra-max` (`codex-sol-max`) | `agy-sonnet-high`, `pi-sonnet-max`, `pi-deepseek-flash` | `read-only` (`ro-probe.sb`) |
 | `debug_fix` | `claude:claude-sonnet-5-5@max` | `codex-sol-max` | `agy-sonnet-high`, `pi-sonnet-max`, `pi-deepseek-flash` | `workspace-write` |
-| `explore` | `codex:gpt-6.2-astra@xhigh` | `codex-astra-xhigh` | `agy-neon-xhigh`, `pi-astra-xhigh`, `pi-deepseek-flash` | `read-only` (`-s read-only`) |
+| `explore` | `codex:gpt-6.2-astra@xhigh` | `codex-astra-xhigh` | `agy-neon-xhigh`, `pi-astra-xhigh`, `pi-deepseek-flash` | `read-only` (native Codex profile) |
 | `audit` | `agy:gemini-4-carbon-high` | `codex-astra-max` | `claude-opus-max`, `pi-deepseek-flash` | `read-only` (`ro-probe.sb`) |
-| `design_review` | `codex:gpt-6.2-astra@max` | `codex-astra-max` | `agy-carbon-high`, `claude-sonnet-max`, `agy-sonnet-high` | `read-only` (`-s read-only`) |
-| `cold_review` | `codex:gpt-6.2-astra@xhigh` (`max` on `--important`) | `codex-astra-xhigh` / `codex-sol-max` | `agy-carbon-high`, `pi-deepseek-flash` | `read-only` (`-s read-only`) |
+| `design_review` | `codex:gpt-6.2-astra@max` | `codex-astra-max` | `agy-carbon-high`, `claude-sonnet-max`, `agy-sonnet-high` | `read-only` (native Codex profile) |
+| `cold_review` | `codex:gpt-6.2-astra@xhigh` (`max` on `--important`) | `codex-astra-xhigh` / `codex-sol-max` | `agy-carbon-high`, `pi-deepseek-flash` | `read-only` (native Codex profile) |
 | `cross_review` | `claude:claude-sonnet-5-5@max` | `codex-astra-max` (when non-GPT wrote) | `agy-carbon-high`, `agy-sonnet-high`, `pi-sonnet-max`, `pi-deepseek-flash` | `read-only` (`ro-probe.sb`) |
 | `cross_review_alt` | `agy:gemini-4-carbon-high` | `codex-astra-max` (when non-GPT wrote) | `agy-sonnet-high`, `pi-deepseek-flash` | `read-only` (`ro-probe.sb`) |
 
@@ -89,11 +89,11 @@ arb resolve-review <dissenting-attempt-id> --note "<host evidence and ruling>"
 **Model & Sandbox Invariants (enforced in `arb` code)**:
 1. **Effort.** `arb config` lists the permitted route values and defaults. Model availability and the effective thinking level depend on the installed CLI and provider. Antigravity routes validate the model-specific effort suffix.
 2. **Codex effort.** Use one focused dispatch per task. Arbiter excludes `ultra` from its routes.
-3. **Worktree locks.** Packages in one Git worktree and nested worktrees share writer exclusion. Candidate hashes recursively include checked-out submodule contents. Gate and acceptance reviews require initialized submodules. Stable readers can overlap a gate. Use `explore --live` or `audit --live` during implementation for advisory results without a snapshot hash.
+3. **Worktree locks.** Packages in one Git worktree and nested worktrees share writer exclusion. Candidate hashes recursively include checked-out submodule contents. Gate and acceptance reviews require initialized submodules. A non-ignored embedded repository needs a checked-out commit. Stable readers can overlap a gate. Use `explore --live` or `audit --live` during implementation for advisory results without a snapshot hash.
    `arb cancel <attempt-id>` freezes identified descendants, checks their birth times and terminates them across process groups. Reconciliation checks the worker session and recorded processes before releasing the lock. A service that started a separate session and was reparented before discovery can outlive its engine.
-4. **Session continuity.** Resume and fork require the same engine and worktree. Moving a read-only session into write mode requires `--fork` on Codex, Claude, or Pi. Acceptance reviews start fresh sessions.
-5. **Model evidence.** Missing or conflicting identity on a successful turn returns 4, an empty verified response returns 3, and incomplete or failed turns fail the attempt. Codex requires a completed turn and checks CLI events or the current session record. Pi records the provider, selected model and reported response model. A relay controls the identity it reports.
-6. **Engine sandboxes.** Codex uses its native permission mode including on resume. On macOS, Claude, agy and Pi receive private scratch. Writers can edit the candidate. Claude runtime writes are scoped to the named session and project. Each agy worker runs with a private home and restores its parent attempt’s archived conversation on resume. To change Arbiter itself, dispatch into a separate checkout using a controller installed outside that checkout.
+4. **Session continuity.** Resume and fork require the same engine and worktree. Claude resume also requires the original `-C` directory. Use `--fork` to continue in a sibling directory, or to move a read-only session into write mode on Codex, Claude or Pi. Acceptance reviews start fresh. Foreground run, review and wait return 124 on timeout. Use `--kill-on-timeout` to cancel outstanding attempts, or resume waiting by ID.
+5. **Model evidence.** Missing or conflicting identity on a successful turn returns 4, an empty verified response returns 3, and incomplete or failed turns fail the attempt. Codex requires a completed turn and checks CLI events or the current session record. Pi records the selected provider and response model. Codex and Claude record the configured route, reported model and explicit endpoint origin when available. A relay controls the identity it reports.
+6. **Engine sandboxes.** Codex starts in a controller-owned directory and private Codex home. Its shell tools use a native role-specific permission profile on fresh, resumed and forked attempts. On macOS, Seatbelt confines Claude, agy and Pi and their children. It protects the ledger, sibling briefs, Git metadata and project-level agent configuration. Each attempt has private scratch. Agy restores its archived conversation. Claude records its named session in the project transcript directory. Model clients retain access to their provider credentials and network. Use a controller outside the candidate when changing Arbiter itself.
 
 ---
 
@@ -103,9 +103,8 @@ Store every brief at a unique expanded absolute path under `/Users/<user>/.arb/b
 
 ### Implementation Brief (9 required sections, in order)
 
-1. **Title + repo path + outside-repo location statement** (verbatim):
-   > *"This brief and every brief or manifest it references live outside the repo at absolute paths under `/Users/<user>/.arb/briefs/<project-slug>/`; read them by absolute path -- the worktree contains none of them."*
-2. **Read first**: spec sections, named seams to reuse, test-fake precedents, prior briefs/replies by absolute path.
+1. **Title, repository path and brief location.** Identify the target checkout and keep the brief in the host's briefs directory.
+2. **Read first.** Name source files, spec sections and test precedents. Attach each required prior brief, reply or manifest with `arb run --input-file <file>`. The worker receives the selected text in its frozen brief.
 3. **Deliver**: exact files, type/function signatures, and test names with required cases.
 4. **Contract Table (mandatory for lifecycle, concurrency, state machines, locks, callbacks, or shared authority)**:
    - One row per operation mutating shared state (`start`, `submit`, `stop`, `tick`, config/generation change, detach, callbacks) and one row per invalidating event (`timeout`, `restart`, `stale data`, `reordered delivery`, `blocked I/O`, `late callback from prior session`).
@@ -135,12 +134,12 @@ Shorter structure: Title + outside-repo location statement, exact question, scop
    - Read `<impl-brief>.reply.md` (never `<impl-brief>.result.md` unless diagnosing a failure).
 2. **Step 2 -- Parallel Verification (`review` + `gate`)**:
    - **Cold & Cross-Family Review**: `arb review --task <id> --brief <impl-brief.md> -C <repo> [--important]` (automatically embeds `agents/reviewer/SKILL.md`, registers the generated review brief SHA-256 per leg, auto-routes 1-leg `cold_review` away from any contributing writer family, and on `--important` runs an orthogonal family `cross_review` / `cross_review_alt` in parallel). Never `--resume` the implementation thread to review itself.
-   - **Host gate.** Pass the executable and arguments after `--`. Use `--required` to register a mandatory check for this writer. The parent owns the ledger and captures output. The command runs offline in macOS Seatbelt or Linux bubblewrap (`/usr/bin/bwrap`) with a private home and temporary directory. Candidate source is read-only. For build products, repeat `--output-dir` with ignored directories free of tracked files. Existing ignored `build`, `dist`, `target` and an ignored `--report-dir` are admitted automatically. Check for a successful exit, fresh requested reports and matching pre/post trees. The command and its identified helpers must finish before the reservation is released.
+   - **Host gate.** Pass the executable and arguments after `--`. Use `--required` for each check the task must pass on every subsequent writer. The host captures the exit status, output and reports. The gate runs offline with read-only source and a private home. On macOS, Arbiter admits the selected executable. Repeat `--read-dir` for additional toolchains or dependency caches. Declared external inputs and ignored working files are fingerprinted. Repeat `--output-dir` for writable Git-ignored build products. Existing ignored `build`, `dist`, `target` and an ignored `--report-dir` qualify automatically. The host OS and system toolchains are trusted inputs. Keep editors and external processes from changing the checkout during verification. Use `--timeout <seconds>` to bound the command and its identified helpers.
 3. **Step 3 -- Adjudication & Stop Rule**:
    - Filter findings for realistic reachability (ignore speculative style nits).
-   - **Acceptance.** Run `arb accept --task <id> -C <repo> [--important]`. Each registered leg must match the writer, tree, frozen brief, family and minimum effort, and return one dedicated `ARB-VERDICT: ACCEPT` line. One independent reviewer family is required. Important tasks require distinct cold and cross families with an independent cross leg. Three-way requires three distinct families. The latest gate and every check explicitly registered with `--required` for this candidate must pass with its own command, cwd and report settings.
-   - **Existing ledgers.** The first ledger command migrates to schema 4. A pending writer from an earlier schema needs a fresh write to capture immutable inputs, followed by a new review and gate. An unidentified earlier contribution is excluded only with evidence of a return to its baseline. If historical baseline evidence is missing, reconstruct the candidate in a clean checkout from a known, independently reviewed revision and start a new task.
-   - **Fix rounds.** Use `arb reject` and dispatch a scoped fix. Pass that writer’s brief path to `arb review`. Execution and review use the frozen requirements and attempt-specific reply. The default scope starts at the writer’s original HEAD (or the empty Git tree). A new review round retains previous substantive dissent for that candidate. A new fix attempt supplies a new candidate. For a demonstrably incorrect finding, record the host’s evidence with `arb resolve-review <attempt-id> --note <ruling>`, then obtain current approvals.
+   - **Acceptance.** Run `arb accept --task <id> -C <repo> [--important]`. Every registered leg must match the writer, tree, frozen brief, family and minimum effort and return one dedicated `ARB-VERDICT: ACCEPT` line. A single-leg reviewer or the important cross leg must be independent of every family with a surviving contribution in this worktree, including changes from other tasks. Important tasks require two distinct families, three-way tasks require three. The latest gate and each required policy must pass on the current writer and inputs.
+   - **Existing ledgers.** The first ledger command migrates to schema 5. For a pending candidate without input fingerprints, dispatch a fresh writer, review and gate. If an unidentified contribution cannot be traced or shown to have been reverted, reconstruct the candidate in a clean checkout from a known, independently reviewed revision.
+   - **Fix rounds.** Wait for the active writer to finish or cancel it, then reject and dispatch the scoped fix. Pass the fix brief path to `arb review`. Each reviewer receives the frozen root requirements, current fix and current writer's reply. Its diff starts at the root writer’s starting revision. Rerun every required gate. For a demonstrably incorrect finding, record objective evidence with `arb resolve-review <attempt-id> --task <id> -C <repo> --note <ruling>` and obtain fresh approvals. The acceptance receipt includes each host ruling on this candidate.
    - **Retry one review leg.** Use `arb status --task <id> -C <repo> --json` to find the leg's generated `brief_path`, role, engine, model, and effort. For a tool failure or exit 6 (`INVALID_FORMAT`), start a fresh `arb run` with those values and the unmodified generated brief. For example, `arb run --role cross_review --engine claude --model claude-sonnet-5-5 --effort max --task <id> --brief <generated-cross-review.md> -C <repo>`. Starting an acceptance review role outside an active `arb review` round or with a modified/arbitrary brief is rejected. Use a fix brief for substantive findings. A fresh full `arb review` keeps the task's highest required leg count.
    - **2nd-Hit Stop Rule.** A second independent rejection of the same `(subsystem, kind)` in the project stops point fixes for that task. Repeating the same decision on one writer is idempotent. Supply a stable `--decision-id` for retries across writer changes. Enumerate the affected operations in the Contract Table, complete design review, then run `arb reset-stop` and dispatch the comprehensive fix.
 

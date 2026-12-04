@@ -14,16 +14,17 @@ const skip = process.platform !== "darwin" || !claude;
 interface ToolResult { text: string; isError: boolean }
 
 // Each new user turn runs one Bash command; the turn ends after its result.
-function loopback(command: () => string, results: ToolResult[]) {
+function loopback(command: () => string, results: ToolResult[], histories?: string[], reply = () => "Finished.") {
   return Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
       if (new URL(request.url).pathname.endsWith("/count_tokens")) return Response.json({ input_tokens: 64 });
       const body = await request.json() as { model: string; stream?: boolean; messages: { content: unknown }[] };
+      histories?.push(JSON.stringify(body.messages));
       const content = body.messages?.at(-1)?.content;
       const result = Array.isArray(content) && content.find(part => part.type === "tool_result");
       if (result) results.push({ text: JSON.stringify(result.content), isError: !!result.is_error });
-      const block = result ? { type: "text", text: "Finished." } : {
+      const block = result ? { type: "text", text: reply() } : {
         type: "tool_use", id: "toolu_" + crypto.randomUUID().replaceAll("-", ""), name: "Bash",
         input: { command: command(), description: "Run the fixture command" },
       };
@@ -83,6 +84,41 @@ function arbEnv(root: string, ledger: string, cfg: string, server: { url: URL })
     DISABLE_AUTOUPDATER: "1", ANTHROPIC_API_KEY: "local-fixture", ANTHROPIC_BASE_URL: server.url.origin,
     NO_PROXY: "localhost,127.0.0.1", HTTP_PROXY: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1" };
 }
+
+test.skipIf(skip)("Claude blocks cross-directory resume and preserves history through a sibling fork", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"arb-claude-scope-")));
+  const histories: string[] = [];
+  let reply = crypto.randomUUID();
+  const server = loopback(() => "pwd", [], histories, () => reply);
+  try {
+    const repo = fixture(root), a = path.join(repo,"a"), b = path.join(repo,"b");
+    fs.mkdirSync(a);
+    fs.mkdirSync(b);
+    const ledger = path.join(root,"ledger"), cfg = path.join(root,"client");
+    claudeConfig(cfg,repo);
+    const env = arbEnv(root,ledger,cfg,server);
+    const turn = (label: string, dir: string, extra: string[] = []) =>
+      arbRun(["--role","debug","--brief",brief(ledger,label),"--task","scope","-C",dir,"--json",
+        "--timeout","25","--kill-on-timeout",...extra],repo,env);
+    const first = await turn("first",a);
+    expect(first.code,first.stderr).toBe(0);
+    const parent = JSON.parse(first.stdout).attempts[0];
+    const count = histories.length;
+    const denied = await turn("sibling-resume",b,["--resume",parent.attempt_id]);
+    expect(denied.stderr).toContain("SESSION_SCOPE_MISMATCH");
+    expect(histories.length).toBe(count);
+    const originalReply = reply;
+    reply = crypto.randomUUID();
+    const fork = await turn("sibling-fork",b,["--fork",parent.attempt_id]);
+    expect(fork.code,fork.stderr).toBe(0);
+    expect(histories.at(-1)).toContain(originalReply);
+    const forkReply = reply;
+    reply = crypto.randomUUID();
+    const next = await turn("continue-fork",b,["--resume",JSON.parse(fork.stdout).attempts[0].attempt_id]);
+    expect(next.code,next.stderr).toBe(0);
+    expect(histories.at(-1)).toContain(forkReply);
+  } finally { server.stop(true); fs.rmSync(root,{recursive:true,force:true}); }
+}, 90_000);
 
 test.skipIf(skip)("Claude Bash reads a diff under both arb sandbox modes", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "arb-claude-"));

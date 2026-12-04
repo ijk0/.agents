@@ -1,5 +1,9 @@
 (version 1)
 (allow default)
+(deny signal)
+(allow signal (target same-sandbox))
+(deny process-info*)
+(allow process-info* (target same-sandbox))
 ;; Engines share the runtime allowances. Writers also receive the worktree.
 (deny file-write*)
 (allow file-write*
@@ -20,6 +24,7 @@
 (if (string=? (param "MODE") "read-only")
   (deny file-write* (subpath (param "WORKTREE_REAL")) (subpath (param "WORKTREE_DATA"))))
 (deny file-write*
+  (regex (param "PROTECTED_RE"))
   (subpath (string-append (param "WORKTREE_REAL") "/.git"))
   (subpath (param "GIT_REAL"))
   (subpath (param "GIT_DATA"))
@@ -29,3 +34,8 @@
   (subpath (param "BRIEFS_DATA"))
   (subpath (param "BRIEF_PARENT_REAL"))
   (subpath (param "BRIEF_PARENT_DATA")))
+;; The controller owns the ledger, receipts and sibling review material.
+(deny file-read* (subpath (param "ARB_HOME_REAL")) (subpath (param "ARB_HOME_DATA"))
+  (subpath (param "BRIEFS_REAL")) (subpath (param "BRIEFS_DATA"))
+  (regex (param "PRIVATE_RE")) (regex (param "PROJECT_CONFIG_RE")))
+(allow file-read* (literal (param "INPUT_REAL")) (literal (param "INPUT_DATA")))

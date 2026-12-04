@@ -26,6 +26,14 @@ function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+export function workerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  for (const name of Object.keys(clean)) {
+    if (/^(?:SSH_AUTH_SOCK|GITHUB_TOKEN|GH_TOKEN|GIT_ASKPASS|BASH_ENV|ENV|NODE_OPTIONS|AWS_.+)$/.test(name)) delete clean[name];
+  }
+  return clean;
+}
+
 export function claudeProjectSlug(dir: string): string {
   return dir.replace(/[^a-zA-Z0-9]/g, "-");
 }
@@ -88,6 +96,20 @@ export function createEngineSandbox(opts: {
   const briefParentReal = fs.realpathSync(briefParent);
 
   const sandboxExecBin = "/usr/bin/sandbox-exec";
+  const input = fs.realpathSync(opts.briefPath);
+  const roots = [worktreeReal, toDataVolumePath(worktreeReal)].map(escapeRegex).join("|");
+  const protectedRe = `^(${roots})(/[^/]+)*/([.]git|[.]claude|[.]codex|[.]gemini|[.]pi|[.]agents|[.]mcp[.]json)(/|$)`;
+  const projectConfig = `^(${roots})(/[^/]+)*/([.]claude|[.]codex|[.]gemini|[.]pi|[.]agents|[.]mcp[.]json)(/|$)`;
+  const hostHome = os.homedir();
+  const privatePaths = [".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".kube", ".docker/config.json",
+    ".config/gh", ".config/gcloud", ".codex", ".pi", ...(opts.engine === "claude" ? [] : [".claude"]),
+    ...(opts.engine === "agy" ? [".gemini/antigravity-cli/brain", ".gemini/antigravity-cli/conversations"] : [".gemini"])]
+    .map(name => path.join(hostHome, name));
+  const privateRoots = privatePaths.flatMap(name => {
+    const real = fs.existsSync(name) ? fs.realpathSync(name) : name;
+    return [name, real, toDataVolumePath(real)];
+  });
+  const credentials = "^(" + [...new Set(privateRoots)].map(escapeRegex).join("|") + ")(/|$)";
 
   return {
     roTmpDir,
@@ -99,6 +121,11 @@ export function createEngineSandbox(opts: {
         "-D",
         `SCRATCH=${roTmpDir}`,
         "-D", `MODE=${opts.permissionMode}`,
+        "-D", `PROTECTED_RE=${protectedRe}`,
+        "-D", `PROJECT_CONFIG_RE=${projectConfig}`,
+        "-D", `PRIVATE_RE=${credentials}`,
+        "-D", `INPUT_REAL=${input}`,
+        "-D", `INPUT_DATA=${toDataVolumePath(input)}`,
         "-D", `CLAUDE_PROJECTS_RE=${escapeRegex(claudeProjectsReal)}`,
         "-D", `CLAUDE_PROJECT_RE=${claudeProjectRe}`,
         "-D", `CLAUDE_SESSION=${claudeSession}`,
@@ -122,7 +149,8 @@ export function createEngineSandbox(opts: {
       return {
         cmd: wrappedCmd,
         env: {
-          ...env,
+          ...workerEnvironment(env),
+          ARB_ACTIVE_WORKER: "1",
           TMPDIR: roTmpDir,
           ...(opts.engine === "claude" ? { CLAUDE_CODE_TMPDIR: roTmpDir } : {}),
           ARB_RO_TMPDIR: roTmpDir,

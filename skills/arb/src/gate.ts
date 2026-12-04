@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { ArbDatabase, ArbGuardError, generateId, type GateRecord } from "./db.ts";
-import { computeProjectSlug, computeTreeHash, resolveWorktree } from "./tree.ts";
+import { captureTree, computeProjectSlug, resolveWorktree } from "./tree.ts";
+import { declaredDigest, digestInputs, ignoredInputs } from "./inputs.ts";
 import { gateSandbox } from "./gate-sandbox.ts";
 
 function findTestXmlFiles(rootDir: string): string[] {
@@ -39,10 +40,15 @@ export async function runHostGate(opts: {
   reportDir?: string;
   expectReports?: number;
   outputDirs?: string[];
+  readDirs?: string[];
+  timeoutSec?: number;
   required?: boolean;
 }): Promise<{ gate: GateRecord; summaryLines: string[] }> {
   if (opts.commandArgs.length === 0) {
     throw new ArbGuardError("INVALID_GATE_CMD", "arb gate requires a command after '--'");
+  }
+  if (opts.timeoutSec !== undefined && (!Number.isFinite(opts.timeoutSec) || opts.timeoutSec <= 0)) {
+    throw new ArbGuardError("INVALID_TIMEOUT", "gate timeout must be a positive number of seconds");
   }
 
   if (opts.expectReports !== undefined && (!Number.isSafeInteger(opts.expectReports) || opts.expectReports < 0)) {
@@ -63,7 +69,7 @@ export async function runHostGate(opts: {
       command: JSON.stringify(opts.commandArgs), logPath, startedAtMs: Date.now(),
       required: opts.required,
       policy: JSON.stringify([runDir, opts.commandArgs, opts.reportDir ?? null, opts.expectReports ?? null,
-        [...new Set(opts.outputDirs ?? [])].sort()]),
+        [...new Set(opts.outputDirs ?? [])].sort(), ...(opts.readDirs?.length ? [[...new Set(opts.readDirs)].sort()] : [])]),
     });
   }).immediate();
   let preTreeHash = "";
@@ -73,16 +79,24 @@ export async function runHostGate(opts: {
     fs.mkdirSync(opts.db.logsDir, { recursive: true });
     fs.writeFileSync(markerPath, `${Date.now()}\n`, "utf8");
     const markerMtimeMs = fs.statSync(markerPath).mtimeMs;
-    preTreeHash = computeTreeHash(realWorktree, true);
+    const tree = captureTree(realWorktree,true);
+    preTreeHash = tree.hash;
+    const inputs = tree.git ? ignoredInputs(realWorktree, tree.submodules) : {};
+    const task = opts.db.getTask(projectSlug,opts.taskId);
+    if (task?.latest_write_attempt_id) opts.db.assertCandidate(opts.db.getAttempt(task.latest_write_attempt_id)!, tree, inputs);
     opts.db.db.query("UPDATE gates SET start_tree_hash=?, tree_hash=? WHERE gate_id=?")
       .run(preTreeHash, preTreeHash, gateId);
-    sandbox = gateSandbox(realWorktree, runDir, opts.db.arbHome, opts.commandArgs, opts.outputDirs ?? [], opts.reportDir);
+    sandbox = gateSandbox(realWorktree, runDir, opts.db.arbHome, opts.commandArgs, opts.outputDirs ?? [], opts.reportDir, opts.readDirs);
+    const deps = declaredDigest(sandbox.reads);
+    const inputHash = digestInputs(inputs,sandbox.outputs);
+    opts.db.db.query("INSERT INTO gate_inputs(gate_id,outputs,reads,dependencies,input_hash) VALUES(?,?,?,?,?)")
+      .run(gateId, JSON.stringify(sandbox.outputs), JSON.stringify(sandbox.reads), deps, inputHash);
     const logFd = fs.openSync(logPath, "w");
     let spawnError: string | undefined;
     let exitCode: number;
     try {
       const child = spawn(sandbox.args[0]!, sandbox.args.slice(1), {
-        cwd: runDir, env: sandbox.env, detached: true, stdio: "pipe",
+        cwd: sandbox.cwd, env: sandbox.env, detached: true, stdio: "pipe",
       });
       // Only the controller opens the ledger log. The command inherits pipes.
       const recordOutput = (chunk: Buffer) => {
@@ -111,15 +125,35 @@ export async function runHostGate(opts: {
         await closed;
         throw err;
       }
+      const deadline = opts.timeoutSec === undefined ? Infinity : Date.now() + opts.timeoutSec * 1000;
+      let timedOut = false;
+      if (Number.isFinite(deadline) && child.pid) {
+        let complete = false;
+        void closed.then(() => { complete = true; });
+        while (!complete) {
+          if (Date.now() >= deadline) { timedOut = true; opts.db.stopGateCommand(gateId,child.pid); }
+          await Promise.race([closed, Bun.sleep(Math.max(10, Math.min(150, deadline - Date.now())))]);
+        }
+      }
       exitCode = await closed;
-      while (child.pid && opts.db.gateMembersAlive(gateId, child.pid)) await Bun.sleep(200);
+      while (child.pid && opts.db.gateMembersAlive(gateId, child.pid)) {
+        if (Date.now() >= deadline) { timedOut = true; opts.db.stopGateCommand(gateId,child.pid); }
+        await Bun.sleep(100);
+      }
+      if (timedOut) { exitCode = 124; spawnError = "GATE_TIMEOUT"; }
       releaseSafe = true;
       if (spawnError && exitCode === 0) exitCode = 1;
     } finally {
       fs.closeSync(logFd);
     }
 
-    const postTreeHash = computeTreeHash(realWorktree, true);
+    const end = captureTree(realWorktree,true);
+    const postTreeHash = end.hash;
+    const after = end.git ? ignoredInputs(realWorktree,end.submodules) : {};
+    if (inputHash !== digestInputs(after,sandbox.outputs) || deps !== declaredDigest(sandbox.reads)) {
+      throw new ArbGuardError("INPUT_DRIFT","build inputs changed during the gate");
+    }
+    if (preTreeHash === postTreeHash) opts.db.db.query("UPDATE gate_inputs SET end_inputs=? WHERE gate_id=?").run(digestInputs(after),gateId);
     const scanRoot = opts.reportDir
       ? path.resolve(runDir, opts.reportDir)
       : runDir;

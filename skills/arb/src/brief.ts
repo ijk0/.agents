@@ -120,6 +120,7 @@ export function nextReviewBriefPath(implBriefPath: string, suffixTag = "review")
 export function buildReviewBrief(opts: {
   skillDir: string;
   implBriefPath: string;
+  rootBriefPath?: string;
   replyPath: string;
   scope: string;
   extraFilePath?: string;
@@ -143,19 +144,18 @@ export function buildReviewBrief(opts: {
   const titleMatch = implText.match(/^#\s+(.+)$/m);
   const title = titleMatch ? titleMatch[1]!.trim() : path.basename(implAbs);
 
-  const reviewerSkillPath = path.resolve(opts.skillDir, "..", "..", "agents", "reviewer", "SKILL.md");
-  let reviewerProtocol = "";
-  if (fs.existsSync(reviewerSkillPath)) {
-    const rawSkill = fs.readFileSync(reviewerSkillPath, "utf8");
-    reviewerProtocol = rawSkill.replace(/^---[\s\S]*?---\s*/, "").trim();
-  }
+  const reviewerSkillPath = ["../../agents/reviewer/SKILL.md", "../reviewer/SKILL.md"]
+    .map(rel => path.resolve(opts.skillDir, rel)).find(file => fs.existsSync(file));
+  if (!reviewerSkillPath) throw new Error("MISSING_REVIEWER_PROTOCOL: install the reviewer skill alongside arb");
+  const reviewerProtocol = fs.readFileSync(reviewerSkillPath, "utf8").replace(/^---[\s\S]*?---\s*/, "").trim();
+  if (!reviewerProtocol) throw new Error("MISSING_REVIEWER_PROTOCOL: reviewer skill is empty");
 
   const sections: string[] = [
     `# Adversarial Review [${opts.legLabel}] (read-only: do not modify any files)`,
     `Under review: ${title}`,
     `Diff / target scope: ${opts.scope}`,
     "",
-    `Read this review brief under \`${briefsDir}/\` and the recorded task inputs at the absolute paths below. Check implementer claims against the worktree and original requirements.`,
+    `This brief includes the host's frozen inputs. Their paths identify each source. Check implementer claims against the worktree and original requirements.`,
     "Read-only: do not modify any files in the worktree or briefs directory. If you compile or run isolated test probes, write temporary artifacts ONLY under `$TMPDIR`.",
     "",
     "Do your best to find concrete, realistic reasons to REJECT the current change.",
@@ -169,6 +169,9 @@ export function buildReviewBrief(opts: {
   sections.push(
     "",
     "## Original Task Brief",
+    ...(opts.rootBriefPath && opts.rootBriefPath !== implAbs ? [
+      `(\`${opts.rootBriefPath}\`)`, "", fs.readFileSync(opts.rootBriefPath,"utf8").trim(), "", "## Current Fix Brief",
+    ] : []),
     `(\`${implAbs}\`)`,
     "",
     implText.trim(),

@@ -13,7 +13,7 @@ function ignoredOutput(root: string, directory: string): boolean {
   return ignored.status === 0 && tracked.status === 0 && !tracked.stdout;
 }
 
-export function gateSandbox(root: string, cwd: string, arbHome: string, command: string[], outputs: string[], reportDir?: string) {
+export function gateSandbox(root: string, cwd: string, arbHome: string, command: string[], outputs: string[], reportDir?: string, readDirs: string[] = []) {
   const allowed = new Set<string>();
   for (const arg of outputs) {
     const dir = path.resolve(cwd, arg);
@@ -26,6 +26,28 @@ export function gateSandbox(root: string, cwd: string, arbHome: string, command:
   }
 
   const state = fs.realpathSync(arbHome);
+  const secrets = [state, ...[".ssh",".aws",".gnupg",".codex",".claude",".pi",".gemini"].map(name => path.join(os.homedir(),name))];
+  const reads = new Set<string>();
+  if (process.platform === "darwin") {
+    for (const dir of readDirs) {
+      const selected = path.resolve(cwd, dir);
+      const real = fs.realpathSync(selected);
+      if (secrets.some(s => overlappingTrees(real,s)) || [...allowed].some(output => overlappingTrees(output,real))) {
+        throw new Error("unsafe gate read directory: " + dir);
+      }
+      reads.add(selected);
+      reads.add(real);
+    }
+    const binary = command[0].includes("/") ? path.resolve(cwd,command[0]) : Bun.which(command[0]);
+    if (binary && fs.existsSync(binary)) {
+      const real = fs.realpathSync(binary);
+      if (secrets.some(s => containsPath(s,real))) throw new Error("unsafe gate executable");
+      if (!containsPath(root,real) && !["/bin","/usr","/opt/homebrew","/nix/store","/sbin","/System"].some(s=>containsPath(s,real))) {
+        reads.add(binary);
+        reads.add(real);
+      }
+    }
+  }
   for (const dir of allowed) {
     let ancestor = dir;
     while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
@@ -42,7 +64,7 @@ export function gateSandbox(root: string, cwd: string, arbHome: string, command:
       LC_ALL: process.env.LC_ALL, CI: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
     };
     const system = process.platform === "darwin"
-      ? ["/System/Library", "/Library/Apple", "/Library/Developer", "/Applications/Xcode.app", "/usr", "/bin", "/sbin", "/opt/homebrew", "/nix/store", "/private/etc", "/dev"]
+      ? ["/System/Library", "/Library/Apple", "/Library/Developer", "/Library/Java/JavaVirtualMachines", "/Applications/Xcode.app", "/usr", "/bin", "/sbin", "/opt/homebrew", "/nix/store", "/private/etc", "/dev"]
       : ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/nix/store"];
     const git = spawnSync("git", ["-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"], {encoding:"utf8"});
     const readable = [root, ...system, ...(git.status === 0 ? [fs.realpathSync(git.stdout.trimEnd())] : [])];
@@ -56,9 +78,9 @@ export function gateSandbox(root: string, cwd: string, arbHome: string, command:
         "(deny mach-lookup)", '(allow mach-lookup (global-name "com.apple.system.logger"))',
         fs.existsSync("/System/Library/Sandbox/Profiles/dyld-support.sb")
           ? '(import "dyld-support.sb")' : '(allow file-read* (literal "/"))',
-        "(allow file-read* " + rules([...readable, ...writable]) + ")",
+        "(allow file-read* " + rules([...readable, ...writable, ...reads]) + ")",
         "(allow file-write* " + rules(writable) + ' (literal "/dev/null"))',
-        "(deny file-read* file-write* " + rules([state]) + ")",
+        "(deny file-read* file-write* " + rules(secrets) + ")",
       ].join("\n");
       prefix = ["/usr/bin/sandbox-exec", "-p", profile];
     } else if (process.platform === "linux" && fs.existsSync("/usr/bin/bwrap")) {
@@ -70,8 +92,11 @@ export function gateSandbox(root: string, cwd: string, arbHome: string, command:
     } else throw new Error("host gate requires macOS Seatbelt or Linux /usr/bin/bwrap");
 
     // The detached session cannot execute candidate code before its identity is durable.
-    return { args: ["/bin/sh", "-c", 'IFS= read -r ready && [ "$ready" = ready ] && exec "$@"', "arb-gate", ...prefix, ...command],
-      env, cleanup: () => fs.rmSync(scratch, {recursive:true,force:true}) };
+    const args = process.platform === "darwin"
+      ? [process.execPath, path.resolve(import.meta.dir, "../bin/arb"), "_gate-command", cwd, ...prefix, ...command]
+      : ["/bin/sh", "-c", 'IFS= read -r ready && [ "$ready" = ready ] && exec "$@"', "arb-gate", ...prefix, ...command];
+    return { args, cwd: process.platform === "darwin" ? "/" : cwd,
+      env, outputs:[...allowed], reads:[...reads].sort(), cleanup: () => fs.rmSync(scratch, {recursive:true,force:true}) };
   } catch (err) {
     fs.rmSync(scratch, {recursive:true,force:true});
     throw err;

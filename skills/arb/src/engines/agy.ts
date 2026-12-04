@@ -147,7 +147,7 @@ export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResu
 
     if (stdoutText) {
         try {
-          const parsed = parseFinalObject(stdoutText);
+          const parsed = parseFinalObject(stdoutText, item => typeof item.status === "string" && ("response" in item || "error" in item || "conversation_id" in item));
           if (typeof parsed.conversation_id === "string" && parsed.conversation_id) {
             engineSessionId = parsed.conversation_id;
           }
