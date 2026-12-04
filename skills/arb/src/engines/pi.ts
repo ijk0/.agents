@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { createEngineSandbox } from "../sandbox.ts";
+import { verifyModelMatch } from "../db.ts";
 import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
 
 function prepareIsolatedPiAgentDir(targetDir: string, worktree: string): void {
@@ -138,7 +139,31 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
     let observedModel: string | null = null;
     let lastAssistantReply = "";
     let streamErrorMessage: string | null = null;
+    let finished = false;
+    let modelEvidence: EngineRunResult["modelEvidence"];
+    let identityMismatch = false;
     const stderrChunks: string[] = [];
+
+    const observeAssistant = (msg: Record<string, unknown>) => {
+      if (msg.role !== "assistant") return;
+      if (typeof msg.model !== "string" || !msg.model) {
+        identityMismatch = true;
+        return;
+      }
+      const configured = msg.model;
+      const provider = typeof msg.provider === "string" ? msg.provider : configured.split("/").slice(0, -1).join("/");
+      const responseModel = typeof msg.responseModel === "string" && msg.responseModel ? msg.responseModel : null;
+      const effective = responseModel ?? configured;
+      const observed = effective.includes("/") ? effective : provider ? provider + "/" + effective : null;
+      // A later message cannot erase an earlier backend change in this turn.
+      if (!identityMismatch) {
+        modelEvidence = { provider, model: configured, responseModel };
+        observedModel = observed;
+        identityMismatch = provider !== ctx.model.split("/")[0] ||
+          !verifyModelMatch("pi", ctx.model, ctx.effort, observed).ok;
+        if (engineSessionId) ctx.onSession?.(engineSessionId, observedModel);
+      }
+    };
 
     const handleJsonLine = (line: string) => {
       const trimmed = line.trim();
@@ -161,44 +186,21 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
           ctx.onSession?.(engineSessionId, observedModel);
         }
 
-        if (typeof ev.model === "string" && ev.model) {
-          observedModel = ev.model;
-        }
-        if (typeof ev.response === "string" && ev.response.trim()) {
-          lastAssistantReply = ev.response;
-        }
-
         const msg =
           ev.message && typeof ev.message === "object"
             ? (ev.message as Record<string, unknown>)
             : null;
-        if (msg) {
-          if (typeof msg.model === "string" && msg.model) {
-            observedModel = msg.model;
-            if (engineSessionId) ctx.onSession?.(engineSessionId, observedModel);
-          }
-          if (msg.role === "assistant") {
-            const txt = extractPiAssistantText(msg);
-            if (txt.trim()) lastAssistantReply = txt;
-            if (typeof msg.errorMessage === "string" && msg.errorMessage) {
-              streamErrorMessage = msg.errorMessage;
-            }
-          }
-        }
+        if (msg && type === "message_end") observeAssistant(msg);
 
         if (type === "agent_end" && Array.isArray(ev.messages)) {
-          for (const m of ev.messages) {
-            if (m && typeof m === "object") {
-              const rec = m as Record<string, unknown>;
-              if (rec.role === "assistant") {
-                if (typeof rec.model === "string" && rec.model) observedModel = rec.model;
-                const txt = extractPiAssistantText(rec);
-                if (txt.trim()) lastAssistantReply = txt;
-                if (typeof rec.errorMessage === "string" && rec.errorMessage) {
-                  streamErrorMessage = rec.errorMessage;
-                }
-              }
-            }
+          const messages = ev.messages.filter((m): m is Record<string, unknown> =>
+            !!m && typeof m === "object" && m.role === "assistant");
+          for (const message of messages) observeAssistant(message);
+          const last = messages.at(-1);
+          finished = last?.stopReason === "stop";
+          if (last) {
+            lastAssistantReply = extractPiAssistantText(last);
+            if (last.errorMessage || !finished) streamErrorMessage = String(last.errorMessage || `Pi stopped: ${last.stopReason ?? "unknown"}`);
           }
         }
 
@@ -249,10 +251,11 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
     // Archive read-only session logs back outside sandbox so --fork works later
     copyDirectoryFiles(sessionDir, archive);
 
-    const finalExit = streamErrorMessage && exitCode === 0 ? 1 : exitCode;
+    if (!finished) streamErrorMessage ||= "Pi stream ended without a successful agent_end";
+    const finalExit = exitCode || (streamErrorMessage ? 1 : identityMismatch ? 4 : 0);
     const errorMessage =
       finalExit !== 0
-        ? streamErrorMessage || stderrChunks.join("").trim().slice(-600) || `pi exited with code ${finalExit}`
+        ? streamErrorMessage || (identityMismatch ? "MODEL_MISMATCH: Pi provider or response model differs from the request" : null) || stderrChunks.join("").trim().slice(-600) || `pi exited with code ${finalExit}`
         : null;
 
     appendResultLine(
@@ -265,6 +268,7 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
       replyText: lastAssistantReply.trim(),
       engineSessionId,
       observedModel,
+      modelEvidence,
       errorMessage,
     };
   } finally {

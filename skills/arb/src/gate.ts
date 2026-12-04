@@ -3,6 +3,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { ArbDatabase, ArbGuardError, generateId, type GateRecord } from "./db.ts";
 import { computeProjectSlug, computeTreeHash, resolveWorktree } from "./tree.ts";
+import { gateSandbox } from "./gate-sandbox.ts";
 
 function findTestXmlFiles(rootDir: string): string[] {
   const results: string[] = [];
@@ -37,6 +38,8 @@ export async function runHostGate(opts: {
   commandArgs: string[];
   reportDir?: string;
   expectReports?: number;
+  outputDirs?: string[];
+  required?: boolean;
 }): Promise<{ gate: GateRecord; summaryLines: string[] }> {
   if (opts.commandArgs.length === 0) {
     throw new ArbGuardError("INVALID_GATE_CMD", "arb gate requires a command after '--'");
@@ -58,34 +61,65 @@ export async function runHostGate(opts: {
     opts.db.recordGateStart({
       gateId, taskId: opts.taskId, projectSlug, worktree: realWorktree,
       command: JSON.stringify(opts.commandArgs), logPath, startedAtMs: Date.now(),
+      required: opts.required,
+      policy: JSON.stringify([runDir, opts.commandArgs, opts.reportDir ?? null, opts.expectReports ?? null,
+        [...new Set(opts.outputDirs ?? [])].sort()]),
     });
   }).immediate();
   let preTreeHash = "";
+  let releaseSafe = true;
+  let sandbox: ReturnType<typeof gateSandbox> | undefined;
   try {
     fs.mkdirSync(opts.db.logsDir, { recursive: true });
     fs.writeFileSync(markerPath, `${Date.now()}\n`, "utf8");
     const markerMtimeMs = fs.statSync(markerPath).mtimeMs;
-    preTreeHash = computeTreeHash(realWorktree);
+    preTreeHash = computeTreeHash(realWorktree, true);
     opts.db.db.query("UPDATE gates SET start_tree_hash=?, tree_hash=? WHERE gate_id=?")
       .run(preTreeHash, preTreeHash, gateId);
+    sandbox = gateSandbox(realWorktree, runDir, opts.db.arbHome, opts.commandArgs, opts.outputDirs ?? [], opts.reportDir);
     const logFd = fs.openSync(logPath, "w");
     let spawnError: string | undefined;
     let exitCode: number;
     try {
-      exitCode = await new Promise<number>((resolve) => {
-        const child = spawn(opts.commandArgs[0]!, opts.commandArgs.slice(1), {
-          cwd: runDir,
-          env: process.env,
-          stdio: ["ignore", logFd, logFd],
-        });
-        child.on("error", err => { spawnError = err.message; });
-        child.on("close", code => resolve(code ?? 1));
+      const child = spawn(sandbox.args[0]!, sandbox.args.slice(1), {
+        cwd: runDir, env: sandbox.env, detached: true, stdio: "pipe",
       });
+      // Only the controller opens the ledger log. The command inherits pipes.
+      const recordOutput = (chunk: Buffer) => {
+        if (spawnError) return;
+        try { fs.writeFileSync(logFd, chunk); }
+        catch (err) { spawnError = `cannot record gate output: ${(err as Error).message}`; }
+      };
+      child.stdout.on("data", recordOutput);
+      child.stderr.on("data", recordOutput);
+      const closed = new Promise<number>((resolve) => {
+        child.on("error", err => { spawnError = err.message; });
+        child.stdin.on("error", () => { /* the launcher can exit before the handshake */ });
+        child.on("close", (code, signal) => {
+          if (signal) spawnError ||= `gate terminated by ${signal}`;
+          resolve(code ?? 1);
+        });
+      });
+      try {
+        if (child.pid) {
+          opts.db.bindGateCommand(gateId, child.pid);
+          releaseSafe = false;
+          child.stdin.end("ready\n");
+        }
+      } catch (err) {
+        child.stdin.end();
+        await closed;
+        throw err;
+      }
+      exitCode = await closed;
+      while (child.pid && opts.db.gateMembersAlive(gateId, child.pid)) await Bun.sleep(200);
+      releaseSafe = true;
+      if (spawnError && exitCode === 0) exitCode = 1;
     } finally {
       fs.closeSync(logFd);
     }
 
-    const postTreeHash = computeTreeHash(realWorktree);
+    const postTreeHash = computeTreeHash(realWorktree, true);
     const scanRoot = opts.reportDir
       ? path.resolve(runDir, opts.reportDir)
       : runDir;
@@ -157,6 +191,9 @@ export async function runHostGate(opts: {
     } catch {
       // Ignore marker cleanup failure.
     }
-    opts.db.releaseGateLock(realWorktree, gateId);
+    if (releaseSafe) {
+      opts.db.releaseGateLock(realWorktree, gateId);
+      sandbox?.cleanup();
+    }
   }
 }

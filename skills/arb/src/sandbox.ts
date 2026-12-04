@@ -50,6 +50,7 @@ export function createEngineSandbox(opts: {
   worktree: string;
   briefsRootDir: string;
   briefPath: string;
+  originalBriefPath?: string;
   claudeSessionId?: string;
 }): EngineSandbox {
   // Unsandboxed Claude sessions source shell snapshots and load memory and
@@ -60,7 +61,7 @@ export function createEngineSandbox(opts: {
   }
   fs.mkdirSync(opts.worktree, { recursive: true });
   fs.mkdirSync(opts.briefsRootDir, { recursive: true });
-  const briefParent = path.dirname(path.resolve(opts.briefPath));
+  const briefParent = path.dirname(path.resolve(opts.originalBriefPath ?? opts.briefPath));
   fs.mkdirSync(briefParent, { recursive: true });
 
   const baseTmp = fs.realpathSync("/tmp");
@@ -83,7 +84,6 @@ export function createEngineSandbox(opts: {
     ? claudeProjectDirPattern([opts.worktree, worktreeReal])
     : "no-claude-project";
   const claudeSession = opts.engine === "claude" ? opts.claudeSessionId! : "no-claude-session";
-  const agyState = opts.engine === "agy" ? path.join(os.homedir(), ".gemini", "antigravity-cli") : roTmpDir;
   const briefsReal = fs.realpathSync(opts.briefsRootDir);
   const briefParentReal = fs.realpathSync(briefParent);
 
@@ -102,7 +102,6 @@ export function createEngineSandbox(opts: {
         "-D", `CLAUDE_PROJECTS_RE=${escapeRegex(claudeProjectsReal)}`,
         "-D", `CLAUDE_PROJECT_RE=${claudeProjectRe}`,
         "-D", `CLAUDE_SESSION=${claudeSession}`,
-        "-D", `AGY_STATE=${agyState}`,
         "-D", `ARB_HOME_REAL=${arbHome}`,
         "-D", `ARB_HOME_DATA=${toDataVolumePath(arbHome)}`,
         "-D", `GIT_REAL=${commonGit}`,

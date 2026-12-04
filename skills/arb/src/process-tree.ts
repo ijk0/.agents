@@ -32,7 +32,7 @@ export function attemptProcesses(worker: number, roots: ProcessIdentity[]): Entr
     size = owned.size;
     for (const p of table) if (owned.has(p.parent)) owned.add(p.pid);
   }
-  return table.filter(p => owned.has(p.pid) && !p.state.includes("Z"));
+  return table.filter(p => p.pid !== ps.pid && owned.has(p.pid) && !p.state.includes("Z"));
 }
 
 export function birthStamp(pid: number): string | null {

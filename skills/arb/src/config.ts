@@ -149,8 +149,7 @@ export function classifyModelFamily(model: string): ModelFamily {
   if (
     bare.startsWith("claude-") ||
     bare.includes("claude") ||
-    ["sonnet", "opus", "fable", "haiku"].includes(bare) ||
-    lower.startsWith("anthropic/")
+    ["sonnet", "opus", "fable", "haiku"].includes(bare)
   ) {
     return "claude";
   }
@@ -158,15 +157,14 @@ export function classifyModelFamily(model: string): ModelFamily {
     bare.startsWith("gpt-") ||
     bare.includes("gpt-") ||
     /^o[134](-|$)/.test(bare) ||
-    lower.startsWith("openai/") ||
     bare.includes("codex")
   ) {
     return "gpt";
   }
-  if (bare.startsWith("gemini-") || bare.includes("gemini") || lower.startsWith("google/")) {
+  if (bare.startsWith("gemini-") || bare.includes("gemini")) {
     return "gemini";
   }
-  if (bare.startsWith("deepseek") || bare.includes("deepseek") || lower.startsWith("deepseek/")) {
+  if (bare.startsWith("deepseek") || bare.includes("deepseek")) {
     return "deepseek";
   }
   return "other";

@@ -80,8 +80,9 @@ export function parseAgyUsageJson(rawStdout: string, nowMs = Date.now()): AgyQuo
     const rawBuckets = Array.isArray(grp.buckets) ? (grp.buckets as Record<string, unknown>[]) : [];
     for (const b of rawBuckets) {
       const resetTimeIso = String(b.reset_time || "1970-01-01T00:00:00Z");
-      const remainingFraction =
-        typeof b.remaining_fraction === "number" ? b.remaining_fraction : 1;
+      const remainingFraction = b.remaining_fraction;
+      if (typeof remainingFraction !== "number" || !Number.isFinite(remainingFraction) ||
+          remainingFraction < 0 || remainingFraction > 1) continue;
       buckets.push({
         id: String(b.id || ""),
         groupName,
@@ -123,7 +124,7 @@ export function fetchAgyQuotaLive(arbHome = getArbHome()): AgyQuotaSnapshot {
     env: { ...process.env, ARB_AGY_WORKER: "1" },
   });
 
-  if (res.status !== 0 && !res.stdout?.trim()) {
+  if (res.status !== 0) {
     throw new Error(
       `agy /usage failed (exit=${res.status}): ${(res.stderr || "").trim().slice(0, 300)}`,
     );
@@ -394,9 +395,9 @@ export async function handleStopHook(
       try {
         const refreshed = fetchAgyQuotaLive(arbHome);
         const updated = refreshed.buckets.find((b) => b.id === bucketId);
-        if (!updated || updated.remainingFraction > 0.01) {
+        if (updated && updated.remainingFraction > 0.01) {
           process.stderr.write(
-            `[arb quota-guard] Quota replenished (${updated ? `${(updated.remainingFraction * 100).toFixed(0)}%` : "ok"})! Auto-resuming session...\n`,
+            `[arb quota-guard] Quota replenished (${(updated.remainingFraction * 100).toFixed(0)}%)! Auto-resuming session...\n`,
           );
           return `${JSON.stringify({
             decision: "continue",

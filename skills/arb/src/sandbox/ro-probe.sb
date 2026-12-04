@@ -4,15 +4,7 @@
 (deny file-write*)
 (allow file-write*
   (subpath (param "SCRATCH"))
-  (literal "/dev/null")
-  (subpath (string-append (param "AGY_STATE") "/brain"))
-  (subpath (string-append (param "AGY_STATE") "/conversations"))
-  (subpath (string-append (param "AGY_STATE") "/log"))
-  (subpath (string-append (param "AGY_STATE") "/cache"))
-  (subpath (string-append (param "AGY_STATE") "/presence"))
-  (literal (string-append (param "AGY_STATE") "/conversation_summaries.db"))
-  (literal (string-append (param "AGY_STATE") "/conversation_summaries.db-wal"))
-  (literal (string-append (param "AGY_STATE") "/conversation_summaries.db-shm")))
+  (literal "/dev/null"))
 ;; Claude records only this attempt's session under this worktree's project dir.
 ;; Unsandboxed sessions source shell snapshots and load project memory and
 ;; transcripts from the same directory.

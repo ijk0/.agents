@@ -14,7 +14,8 @@ import {
 } from "./config.ts";
 import { canonicalBriefPath, hashFileSha256, isAcceptanceReview, parseReviewVerdict, type ReviewVerdict } from "./brief.ts";
 import { attemptProcesses, birthStamp, type ProcessIdentity } from "./process-tree.ts";
-import { computeProjectSlug, computeTreeHash, resolveWorktree } from "./tree.ts";
+import { computeProjectSlug, computeTreeHash, overlappingTrees, resolveWorktree } from "./tree.ts";
+import type { EngineRunResult } from "./engines/types.ts";
 
 export type AttemptStatus = "running" | "completed" | "failed" | "unknown" | "cancelled";
 
@@ -35,6 +36,8 @@ export interface AttemptRecord {
   engine_session_id: string | null;
   brief_path: string;
   brief_sha256: string | null;
+  base_rev: string | null;
+  model_evidence: string | null;
   result_path: string;
   reply_path: string;
   pid: number | null;
@@ -64,6 +67,8 @@ export interface ReviewLegRecord {
   brief_path: string;
   brief_sha256: string;
   write_attempt_id: string | null;
+  family: ModelFamily | null;
+  min_effort: string | null;
   created_at: string;
 }
 
@@ -88,6 +93,7 @@ export interface GateRecord {
   project_slug: string;
   worktree: string;
   command: string;
+  policy: string | null;
   tree_hash: string;
   start_tree_hash: string | null;
   write_attempt_id: string | null;
@@ -144,6 +150,7 @@ interface AttemptCompletion {
   engineSessionId?: string | null;
   errorMessage?: string | null;
   endTreeHash: string;
+  modelEvidence?: EngineRunResult["modelEvidence"];
 }
 
 export function verifyModelMatch(
@@ -204,6 +211,12 @@ export function generateId(prefix: string): string {
   return `${prefix}-${ts}-${rand}`;
 }
 
+function effortMeets(actual: string, minimum: string | null): boolean {
+  const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  const floor = minimum ? levels.indexOf(minimum) : -1;
+  return floor >= 0 && levels.indexOf(actual) >= floor;
+}
+
 export class ArbDatabase {
   readonly db: Database;
   readonly arbHome: string;
@@ -214,9 +227,24 @@ export class ArbDatabase {
     this.arbHome = paths.arbHome;
     this.logsDir = paths.logsDir;
     this.db = new Database(paths.dbPath, { create: true });
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.transaction(() => this.initSchema()).immediate();
+    try {
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      const deadline = Date.now() + 5000;
+      for (let delay = 10; ; delay = Math.min(200, delay * 2)) {
+        try {
+          const mode = this.db.query("PRAGMA journal_mode=WAL").get() as { journal_mode: string };
+          if (mode.journal_mode !== "wal") throw new Error("SQLite WAL is unavailable");
+          break;
+        } catch (err) {
+          if (!["SQLITE_BUSY", "SQLITE_LOCKED"].includes((err as {code:string}).code) || Date.now() >= deadline) throw err;
+          Bun.sleepSync(delay);
+        }
+      }
+      this.db.transaction(() => this.initSchema()).immediate();
+    } catch (err) {
+      this.db.close();
+      throw err;
+    }
   }
 
   close(): void {
@@ -225,6 +253,25 @@ export class ArbDatabase {
 
   rawReplyBackupPath(attemptId: string): string {
     return path.join(this.logsDir, `${attemptId}.raw-reply.md`);
+  }
+
+  frozenBrief(row: AttemptRecord): string {
+    const stored = this.db.query("SELECT content FROM attempt_inputs WHERE attempt_id=?").get(row.attempt_id) as {content: Uint8Array} | null;
+    if (!stored || !row.brief_sha256 || crypto.createHash("sha256").update(stored.content).digest("hex") !== row.brief_sha256) {
+      throw new ArbGuardError("MISSING_BRIEF_EVIDENCE", "dispatch a new writer to capture the original requirements");
+    }
+    const dir = path.join(this.logsDir, "inputs", row.attempt_id);
+    fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+    const file = path.join(dir, "brief.md");
+    if (!fs.existsSync(file)) {
+      const staging = path.join(dir, crypto.randomUUID() + ".tmp");
+      try {
+        fs.writeFileSync(staging, stored.content, {flag: "wx", mode: 0o400});
+        fs.renameSync(staging, file);
+      } finally { fs.rmSync(staging, {force: true}); }
+    }
+    if (hashFileSha256(file) !== row.brief_sha256) throw new ArbGuardError("BRIEF_MISMATCH", file);
+    return file;
   }
 
   private initSchema(): void {
@@ -313,6 +360,13 @@ export class ArbDatabase {
         PRIMARY KEY (attempt_id, pid, born)
       );
 
+      CREATE TABLE IF NOT EXISTS attempt_inputs (attempt_id TEXT PRIMARY KEY, content BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS review_resolutions (attempt_id TEXT PRIMARY KEY, note TEXT NOT NULL, resolved_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS gate_processes (gate_id TEXT PRIMARY KEY, owner_born TEXT, command_pid INTEGER, command_born TEXT);
+      CREATE TABLE IF NOT EXISTS rejection_decisions (
+        project_slug TEXT NOT NULL, decision_id TEXT NOT NULL, hit_id INTEGER NOT NULL, PRIMARY KEY(project_slug,decision_id)
+      );
+
       CREATE TABLE IF NOT EXISTS worktree_locks (
         worktree TEXT NOT NULL,
         lock_kind TEXT NOT NULL,
@@ -361,6 +415,17 @@ export class ArbDatabase {
     }
     if (version.user_version < 3) {
       this.db.exec("ALTER TABLE attempts ADD COLUMN brief_sha256 TEXT; PRAGMA user_version=3;");
+    }
+    if (version.user_version < 4) {
+      this.db.exec(`
+        ALTER TABLE attempts ADD COLUMN base_rev TEXT;
+        ALTER TABLE attempts ADD COLUMN model_evidence TEXT;
+        ALTER TABLE review_legs ADD COLUMN family TEXT;
+        ALTER TABLE review_legs ADD COLUMN min_effort TEXT;
+        ALTER TABLE gates ADD COLUMN policy TEXT;
+        ALTER TABLE gates ADD COLUMN is_required INTEGER NOT NULL DEFAULT 0;
+        PRAGMA user_version=4;
+      `);
     }
   }
 
@@ -551,18 +616,20 @@ export class ArbDatabase {
     if (!opts.liveRead) this.assertNoWriter(opts.worktree);
     if (opts.permissionMode === "workspace-write") {
       this.assertNoGate(opts.worktree);
-      const reader = this.db.query(`SELECT attempt_id FROM attempts WHERE worktree=?
-        AND permission_mode='read-only' AND live_read=0 AND status IN ('running','unknown') LIMIT 1`).get(opts.worktree);
+      const reader = this.activeWorktrees("read-only").some(w => overlappingTrees(w, opts.worktree));
       if (reader) throw new ArbGuardError("READER_ACTIVE", "wait for active read-only attempts");
     }
     return { resumeTarget, forkTarget };
   }
 
   private assertNoWriter(worktree: string): void {
-    const active = this.db.query(`SELECT attempt_id, status FROM attempts WHERE worktree=?
-      AND permission_mode='workspace-write' AND status IN ('running','unknown') LIMIT 1`)
-      .get(worktree) as Pick<AttemptRecord, "attempt_id" | "status"> | null;
-    if (active) throw new ArbGuardError("WRITE_LOCKED", `worktree has ${active.status} writer ${active.attempt_id}`);
+    const active = this.activeWorktrees("workspace-write").find(w => overlappingTrees(w, worktree));
+    if (active) throw new ArbGuardError("WRITE_LOCKED", `worktree has a reserved writer at ${active}`);
+  }
+
+  private activeWorktrees(mode: PermissionMode): string[] {
+    return this.db.query(`SELECT DISTINCT worktree FROM attempts WHERE permission_mode=?
+      AND live_read=0 AND status IN ('running','unknown')`).all(mode).map(row => (row as {worktree:string}).worktree);
   }
 
   createAttempt(opts: {
@@ -631,7 +698,8 @@ export class ArbDatabase {
         throw new ArbGuardError("BRIEF_IN_USE", "use a unique brief for each concurrent attempt");
       }
       let round: string | null = null;
-      let briefSha256: string | null = opts.briefSha256 ?? null;
+      const content = writer || reviewer ? fs.readFileSync(opts.briefPath) : null;
+      const briefSha256 = content ? crypto.createHash("sha256").update(content).digest("hex") : null;
       if (reviewer) {
         round = opts.reviewRound ?? task.review_round;
         if (!round) {
@@ -648,15 +716,17 @@ export class ArbDatabase {
             `role ${opts.role} is not registered for review round ${round}; start a new round with 'arb review'`,
           );
         }
-        const actualSha256 = briefSha256 ?? (fs.existsSync(opts.briefPath) ? hashFileSha256(opts.briefPath) : null);
-        if (canonicalBriefPath(opts.briefPath) !== canonicalBriefPath(reg.brief_path) || !actualSha256 || actualSha256 !== reg.brief_sha256) {
+        if (canonicalBriefPath(opts.briefPath) !== canonicalBriefPath(reg.brief_path) || briefSha256 !== reg.brief_sha256) {
           throw new ArbGuardError(
             "REVIEW_BRIEF_MISMATCH",
             `acceptance review ${opts.role} must use the unmodified brief generated by 'arb review' (${reg.brief_path})`,
           );
         }
-        briefSha256 = actualSha256;
+        if (!reg.family || reg.family !== family || !effortMeets(opts.requestedEffort, reg.min_effort)) {
+          throw new ArbGuardError("REVIEW_ROUTE_MISMATCH", "retry the registered family and minimum effort or start a new review round");
+        }
       }
+      if (content) this.db.query("INSERT INTO attempt_inputs VALUES (?,?)").run(attemptId, content);
       if (writer || reviewer) {
         this.db.query(`UPDATE tasks SET review_round=?, status=CASE
           WHEN status='accepted' OR (status='rejected' AND ?) THEN 'open' ELSE status END
@@ -738,6 +808,17 @@ export class ArbDatabase {
     return !!row.pid && (groupAlive(row) || attemptProcesses(row.pid, this.members(row.attempt_id)).length > 0);
   }
 
+  async waitForWriterChildren(row: AttemptRecord): Promise<void> {
+    // The worker remains the reservation owner until its engine's helpers drain.
+    const worker = process.pid;
+    while (true) {
+      const members = attemptProcesses(worker, this.members(row.attempt_id)).filter(p => p.pid !== worker);
+      if (!members.length) return;
+      for (const p of members) this.db.query("INSERT OR IGNORE INTO attempt_members VALUES (?,?,?)").run(row.attempt_id, p.pid, p.born);
+      await Bun.sleep(200);
+    }
+  }
+
   bindEnginePid(attemptId: string, pid: number): void {
     this.rememberProcess(attemptId, pid);
     this.db.query("UPDATE attempts SET engine_pid=?, engine_stamp=? WHERE attempt_id=?")
@@ -779,14 +860,16 @@ export class ArbDatabase {
           throw new ArbGuardError("GROUP_IDENTITY_UNKNOWN", "could not verify process ownership; lock retained");
         }
         const allFrozen = live.every(p => p.state.includes("T") && known.get(p.pid) === p.born);
-        // Hold the SQLite writer reservation while stopping processes. Suspending
-        // a worker in its own write transaction would deadlock the next sweep.
+        // Cancel is already fenced in SQLite. Terminate the verified ledger
+        // writer directly: SIGSTOP can suspend it holding a WAL lock after this
+        // transaction commits. Freeze engine descendants for the ownership sweep.
         this.db.transaction(() => {
           for (const p of live) this.db.query("INSERT OR IGNORE INTO attempt_members VALUES (?,?,?)")
             .run(attemptId, p.pid, p.born);
           for (const p of live) {
-            if ((!allFrozen && p.state.includes("T")) || birthStamp(p.pid) !== p.born) continue;
-            try { process.kill(p.pid, allFrozen ? "SIGKILL" : "SIGSTOP"); }
+            const terminate = allFrozen || p.pid === row.pid;
+            if ((!terminate && p.state.includes("T")) || birthStamp(p.pid) !== p.born) continue;
+            try { process.kill(p.pid, terminate ? "SIGKILL" : "SIGSTOP"); }
             catch (err) { if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err; }
           }
         }).immediate();
@@ -903,6 +986,7 @@ export class ArbDatabase {
         `UPDATE attempts
          SET observed_model = COALESCE(?, observed_model),
              engine_session_id = COALESCE(?, engine_session_id),
+             model_evidence = ?,
              status = ?,
              verdict = ?,
              end_tree_hash = ?,
@@ -915,6 +999,7 @@ export class ArbDatabase {
       .run(
         effectiveObserved ?? null,
         opts.engineSessionId ?? null,
+        opts.modelEvidence ? JSON.stringify(opts.modelEvidence) : null,
         finalStatus,
         verdict,
         row.live_read ? null : opts.endTreeHash,
@@ -960,6 +1045,7 @@ export class ArbDatabase {
     stillRunning: string[];
   } {
     this.refreshStaleRunningStates(opts?.worktree);
+    this.db.transaction(() => this.reconcileGateLocks(opts?.worktree)).immediate();
 
     const rows = (
       opts?.worktree
@@ -1002,16 +1088,46 @@ export class ArbDatabase {
     return { recovered, abandoned, stillUnknown, stillRunning };
   }
 
-  private assertNoGate(worktree: string): void {
+  private reconcileGateLocks(worktree?: string): string | undefined {
+    let active: string | undefined;
     const locks = this.db.query("SELECT worktree, owner_id, pid FROM worktree_locks WHERE lock_kind='gate'")
       .all() as { worktree: string; owner_id: string; pid: number }[];
     for (const lock of locks) {
-      if (lock.worktree !== worktree && (!fs.existsSync(lock.worktree) || resolveWorktree(lock.worktree) !== worktree)) continue;
-      if (isPidAlive(lock.pid)) {
-        throw new ArbGuardError("GATE_LOCKED", `worktree already has a running host gate (${lock.owner_id})`);
+      if (worktree && !overlappingTrees(lock.worktree, worktree)) continue;
+      const owner = this.db.query("SELECT * FROM gate_processes WHERE gate_id=?").get(lock.owner_id) as
+        {owner_born:string|null; command_pid:number|null; command_born:string|null} | null;
+      const ownerAlive = isPidAlive(lock.pid);
+      const actualBirth = ownerAlive ? birthStamp(lock.pid) : null;
+      if ((ownerAlive && (!owner?.owner_born || !actualBirth || actualBirth === owner.owner_born)) ||
+          (owner?.command_pid && this.gateMembersAlive(lock.owner_id, owner.command_pid))) {
+        active = lock.owner_id;
+        continue;
       }
+      this.db.query(`UPDATE gates SET status='failed', exit_code=1, error_message='gate owner exited without completion',
+        finished_at_ms=? WHERE gate_id=? AND status='running'`).run(Date.now(), lock.owner_id);
       this.releaseGateLock(lock.worktree, lock.owner_id);
     }
+    return active;
+  }
+
+  private assertNoGate(worktree: string): void {
+    const gate = this.reconcileGateLocks(worktree);
+    if (gate) throw new ArbGuardError("GATE_LOCKED", `worktree already has a running host gate (${gate})`);
+  }
+
+  bindGateCommand(gateId: string, pid: number): void {
+    const born = birthStamp(pid);
+    if (!born) throw new ArbGuardError("GATE_START_FAILED", "cannot identify the gated command");
+    this.db.transaction(() => {
+      this.db.query("UPDATE gate_processes SET command_pid=?, command_born=? WHERE gate_id=?").run(pid, born, gateId);
+      this.db.query("INSERT OR IGNORE INTO attempt_members VALUES (?,?,?)").run(gateId, pid, born);
+    }).immediate();
+  }
+
+  gateMembersAlive(gateId: string, session: number): boolean {
+    const live = attemptProcesses(session, this.members(gateId));
+    for (const p of live) this.db.query("INSERT OR IGNORE INTO attempt_members VALUES (?,?,?)").run(gateId, p.pid, p.born);
+    return live.length > 0;
   }
 
   acquireGateLock(worktree: string, gateId: string): void {
@@ -1020,10 +1136,13 @@ export class ArbDatabase {
       this.assertNoGate(worktree);
       this.db.query(`INSERT INTO worktree_locks (worktree, lock_kind, owner_id, pid, acquired_at)
         VALUES (?, 'gate', ?, ?, ?)`).run(worktree, gateId, process.pid, new Date().toISOString());
+      this.db.query("INSERT INTO gate_processes(gate_id,owner_born) VALUES (?,?)").run(gateId, birthStamp(process.pid));
     }).immediate();
   }
 
   releaseGateLock(worktree: string, gateId: string): void {
+    this.db.query("DELETE FROM attempt_members WHERE attempt_id=?").run(gateId);
+    this.db.query("DELETE FROM gate_processes WHERE gate_id=?").run(gateId);
     this.db
       .query("DELETE FROM worktree_locks WHERE worktree = ? AND lock_kind = 'gate' AND owner_id = ?")
       .run(worktree, gateId);
@@ -1035,6 +1154,8 @@ export class ArbDatabase {
     projectSlug: string;
     worktree: string;
     command: string;
+    policy: string;
+    required?: boolean;
     logPath: string;
     startedAtMs: number;
   }): void {
@@ -1046,8 +1167,8 @@ export class ArbDatabase {
       .query(
         `INSERT INTO gates (
           gate_id, task_id, project_slug, worktree, command, tree_hash, log_path,
-          status, exit_code, fresh_reports, stale_reports, error_message, started_at_ms, finished_at_ms, start_tree_hash, write_attempt_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, 0, 0, NULL, ?, NULL, ?, ?)`,
+          status, exit_code, fresh_reports, stale_reports, error_message, started_at_ms, finished_at_ms, start_tree_hash, write_attempt_id, policy, is_required
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, 0, 0, NULL, ?, NULL, ?, ?, ?, ?)`,
       )
       .run(
         opts.gateId,
@@ -1060,6 +1181,8 @@ export class ArbDatabase {
         opts.startedAtMs,
         null,
         task.latest_write_attempt_id,
+        opts.policy,
+        opts.required ? 1 : 0,
       );
   }
 
@@ -1107,9 +1230,10 @@ export class ArbDatabase {
         FROM attempts WHERE project_slug=? AND permission_mode='workspace-write'
       )
       SELECT DISTINCT observed_model, requested_model FROM history WHERE task_id=?
-        AND NOT (status='cancelled' AND start_tree_hash IS NULL AND engine_pid IS NULL AND launch_pid IS NOT NULL)
+        AND NOT (status IN ('failed','cancelled') AND start_tree_hash IS NULL AND engine_pid IS NULL AND launch_pid IS NOT NULL)
         AND (status='completed' OR end_tree_hash IS NULL OR start_tree_hash IS NOT end_tree_hash)
-        AND NOT (status='cancelled' AND start_tree_hash IS NOT NULL AND next_start IS start_tree_hash)`)
+        AND NOT ((status IN ('cancelled','failed') OR (status='completed' AND observed_model IS NULL))
+          AND start_tree_hash IS NOT NULL AND next_start IS start_tree_hash)`)
       .all(projectSlug, taskId) as Pick<AttemptRecord, "observed_model" | "requested_model">[];
     const families = new Set<ModelFamily>();
     for (const writer of writers) {
@@ -1125,7 +1249,7 @@ export class ArbDatabase {
     worktree: string;
     required: number;
     writerId: string | null;
-    legs: { role: string; briefPath: string; briefSha256: string }[];
+    legs: { role: string; briefPath: string; briefSha256: string; route: {model: string; effort: string} }[];
   }): string {
     if (!opts.legs.length) {
       throw new ArbGuardError("INVALID_REVIEW_ROUND", "review round requires at least one leg");
@@ -1143,8 +1267,8 @@ export class ArbDatabase {
       const round = generateId("review");
       for (const leg of opts.legs) {
         this.db.query(`INSERT INTO review_legs
-          (review_round, project_slug, task_id, role, brief_path, brief_sha256, write_attempt_id, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+          (review_round, project_slug, task_id, role, brief_path, brief_sha256, write_attempt_id, created_at, family, min_effort)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
           round,
           opts.projectSlug,
           opts.taskId,
@@ -1153,6 +1277,8 @@ export class ArbDatabase {
           leg.briefSha256,
           opts.writerId,
           now,
+          classifyModelFamily(leg.route.model),
+          leg.route.effort,
         );
       }
       this.db.query(`UPDATE tasks SET review_round=?, required_reviews=?, important=MAX(important,?),
@@ -1166,7 +1292,7 @@ export class ArbDatabase {
     const reservation = generateId("accept");
     this.acquireGateLock(opts.worktree, reservation);
     try {
-      const tree = computeTreeHash(opts.worktree);
+      const tree = computeTreeHash(opts.worktree, true);
       return this.db.transaction(() => this.acceptSnapshot(opts, tree)).immediate();
     } finally {
       this.releaseGateLock(opts.worktree, reservation);
@@ -1188,6 +1314,7 @@ export class ArbDatabase {
       throw new ArbGuardError("MISSING_IMPLEMENTATION", "latest write must have completed with a verified model");
     }
     if (writer.end_tree_hash !== currentTree) throw new ArbGuardError("TREE_HASH_DRIFT", "worktree changed since implementation");
+    if (!writer.brief_sha256) throw new ArbGuardError("MISSING_BRIEF_EVIDENCE", "a fresh write must capture the original brief");
 
     if (!task.review_round) {
       throw new ArbGuardError("MISSING_COLD_REVIEW", "run 'arb review' on the current implementation");
@@ -1220,12 +1347,21 @@ export class ArbDatabase {
       if (!reg || canonicalBriefPath(leg.brief_path) !== canonicalBriefPath(reg.brief_path) || leg.brief_sha256 !== reg.brief_sha256) {
         throw new ArbGuardError("REVIEW_BRIEF_MISMATCH", `latest ${leg.role} ${leg.attempt_id} does not match the registered arb review brief`);
       }
-      if (leg.live_read || leg.status !== "completed" || leg.permission_mode !== "read-only" || leg.verdict !== "ACCEPT" ||
+      if (reg.family !== leg.model_family || reg.family !== classifyModelFamily(leg.observed_model ?? "") ||
+          !effortMeets(leg.requested_effort, reg.min_effort) ||
+          leg.live_read || leg.status !== "completed" || leg.permission_mode !== "read-only" || leg.verdict !== "ACCEPT" ||
           leg.start_tree_hash !== currentTree || leg.end_tree_hash !== currentTree ||
           !verifyModelMatch(leg.engine, leg.requested_model, leg.requested_effort, leg.observed_model).ok) {
         throw new ArbGuardError("REVIEW_NOT_ACCEPTED", `latest ${leg.role} ${leg.attempt_id} is ${leg.status}, verdict=${leg.verdict ?? "none"}`);
       }
     }
+    const dissent = this.db.query(`SELECT a.attempt_id FROM attempts a
+      JOIN review_legs r ON a.review_round=r.review_round AND a.role=r.role
+      LEFT JOIN review_resolutions d ON d.attempt_id=a.attempt_id
+      WHERE r.write_attempt_id=? AND a.project_slug=? AND a.task_id=?
+        AND a.end_tree_hash=? AND a.status='completed' AND a.verdict IN ('REJECT','ACCEPT-WITH-FIXES')
+        AND d.attempt_id IS NULL LIMIT 1`).get(writer.attempt_id, ...key, currentTree) as {attempt_id:string} | null;
+    if (dissent) throw new ArbGuardError("UNRESOLVED_REVIEW", `fix the candidate or record a host ruling for ${dissent.attempt_id}`);
     const required = Math.max(task.required_reviews, opts.important || task.important ? 2 : 1);
     const writers = this.writerFamilies(opts.projectSlug, opts.taskId);
     if (writers.has("other")) {
@@ -1249,21 +1385,37 @@ export class ArbDatabase {
       }
       crossReviewId = cross.attempt_id;
       const families = new Set([...latest.values()].map(leg => leg.model_family));
-      if (required === 3 && (families.size !== 3 || families.has("other"))) {
-        throw new ArbGuardError("MISSING_CROSS_REVIEW", "three distinct review families must complete this round");
+      if (families.size !== required || families.has("other")) {
+        throw new ArbGuardError("MISSING_CROSS_REVIEW", `${required} distinct review families must complete this round`);
       }
     }
 
     const gate = this.db.query(`SELECT * FROM gates WHERE project_slug=? AND task_id=?
       ORDER BY rowid DESC LIMIT 1`).get(...key) as GateRecord | null;
-    if (gate?.status !== "passed" || gate.start_tree_hash !== currentTree || gate.tree_hash !== currentTree ||
+    if (gate?.status !== "passed" || !gate.policy || gate.start_tree_hash !== currentTree || gate.tree_hash !== currentTree ||
         gate.write_attempt_id !== writer.attempt_id) {
       throw new ArbGuardError("MISSING_FRESH_GATE", "latest host gate must pass on this implementation and tree");
     }
+    const pending = this.db.query(`SELECT 1 FROM gates WHERE rowid IN (
+      SELECT MAX(rowid) FROM gates WHERE project_slug=? AND task_id=? AND write_attempt_id=?
+      GROUP BY policy HAVING MAX(is_required)=1)
+      AND (status!='passed' OR tree_hash!=? OR start_tree_hash IS NOT ?) LIMIT 1`)
+      .get(...key, writer.attempt_id, currentTree, currentTree);
+    if (pending) throw new ArbGuardError("MISSING_FRESH_GATE", "a host-required check has not passed for this candidate");
     this.db.query("UPDATE tasks SET status='accepted', important=MAX(important,?), updated_at=? WHERE project_slug=? AND task_id=?")
       .run(required > 1 ? 1 : 0, new Date().toISOString(), ...key);
     return { treeHash: currentTree, coldReviewId: cold.attempt_id, crossReviewId,
       reviewIds: [...latest.values()].map(leg => leg.attempt_id), gateId: gate.gate_id };
+  }
+
+  resolveReview(attemptId: string, note: string): void {
+    if (!note.trim()) throw new ArbGuardError("MISSING_RULING", "supply the evidence and reason with --note");
+    const row = this.getAttempt(attemptId);
+    if (!row || !row.review_round || row.status !== "completed" ||
+        !["REJECT", "ACCEPT-WITH-FIXES"].includes(row.verdict ?? "")) {
+      throw new ArbGuardError("INVALID_RULING", "expected a completed dissenting review attempt");
+    }
+    this.db.query("INSERT OR IGNORE INTO review_resolutions VALUES (?,?,?)").run(attemptId, note.trim(), new Date().toISOString());
   }
 
   recordRejection(opts: {
@@ -1273,8 +1425,22 @@ export class ArbDatabase {
     subsystem: string;
     kind: string;
     note: string;
+    decisionId?: string;
   }): { hitCount: number; stopRuleTriggered: boolean } {
     return this.db.transaction(() => {
+    const writer = this.db.query(`SELECT attempt_id FROM attempts WHERE project_slug=? AND task_id=?
+      AND permission_mode='workspace-write' ORDER BY rowid DESC LIMIT 1`).get(opts.projectSlug, opts.taskId) as {attempt_id:string} | null;
+    const decision = opts.decisionId ? "id:" + opts.decisionId : "auto:" + crypto.createHash("sha256")
+      .update(JSON.stringify([opts.taskId, writer?.attempt_id, opts.subsystem, opts.kind, opts.note])).digest("hex");
+    const prior = this.db.query(`SELECT h.* FROM rejection_decisions d JOIN defect_hits h ON h.id=d.hit_id
+      WHERE d.project_slug=? AND d.decision_id=?`).get(opts.projectSlug, decision) as
+      {task_id:string;subsystem:string;kind:string;note:string;hit_count:number} | null;
+    if (prior) {
+      if (prior.task_id !== opts.taskId || prior.subsystem !== opts.subsystem || prior.kind !== opts.kind || prior.note !== opts.note) {
+        throw new ArbGuardError("DECISION_CONFLICT", "this decision ID already identifies another ruling");
+      }
+      return { hitCount: prior.hit_count, stopRuleTriggered: prior.hit_count >= 2 };
+    }
     this.upsertTask({
       taskId: opts.taskId,
       projectSlug: opts.projectSlug,
@@ -1290,12 +1456,13 @@ export class ArbDatabase {
     const hitCount = (prev?.cnt ?? 0) + 1;
     const now = new Date().toISOString();
 
-    this.db
+    const inserted = this.db
       .query(
         `INSERT INTO defect_hits (project_slug, task_id, subsystem, kind, note, hit_count, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(opts.projectSlug, opts.taskId, opts.subsystem, opts.kind, opts.note, hitCount, now);
+    this.db.query("INSERT INTO rejection_decisions VALUES (?,?,?)").run(opts.projectSlug, decision, inserted.lastInsertRowid);
 
     const stopRuleTriggered = hitCount >= 2;
     this.db

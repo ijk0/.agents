@@ -14,6 +14,7 @@ export interface EngineRunContext {
   piSessionsDir: string;
   worktree: string;
   briefPath: string;
+  originalBriefPath?: string;
   resultPath: string;
   model: string;
   effort: string;
@@ -30,7 +31,21 @@ export interface EngineRunResult {
   replyText: string;
   engineSessionId?: string | null;
   observedModel?: string | null;
+  modelEvidence?: { provider: string; model: string; responseModel: string | null };
   errorMessage?: string | null;
+}
+
+/** Single JSON result with optional plain diagnostic lines around it. */
+export function parseFinalObject(output: string): Record<string, unknown> {
+  const lines = output.trim().split(/\r?\n/);
+  const first = lines.findIndex(line => line.trimStart().startsWith("{"));
+  let last = lines.length - 1;
+  while (last >= first && last >= 0 && !lines[last]!.trimEnd().endsWith("}")) {
+    if (/^\s*[{[]/.test(lines[last]!)) throw new Error("truncated engine result");
+    last--;
+  }
+  if (first < 0 || last < first) throw new Error("missing engine result");
+  return JSON.parse(lines.slice(first, last + 1).join("\n")) as Record<string, unknown>;
 }
 
 export function resolveExecutable(envOverrideKey: string, binName: string): string {

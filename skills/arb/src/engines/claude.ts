@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { createEngineSandbox } from "../sandbox.ts";
-import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+import { parseFinalObject, resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
 
 export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
   const claudeBin = resolveExecutable("ARB_CLAUDE_BIN", "claude");
@@ -34,7 +34,7 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
       "--disable-slash-commands",
       "--dangerously-skip-permissions",
       "--add-dir",
-      path.dirname(ctx.briefPath),
+      path.dirname(ctx.originalBriefPath ?? ctx.briefPath),
     ];
 
     if (ctx.permissionMode === "read-only") {
@@ -76,6 +76,7 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
       });
 
       if (child.pid) ctx.onSpawn?.(child.pid);
+      child.stdin.on("error", err => { if ((err as NodeJS.ErrnoException).code !== "EPIPE") reject(err); });
       child.stdin.write(fullPrompt + reviewSuffix(ctx.role));
       child.stdin.end();
 
@@ -103,16 +104,8 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
     let finalExit = exitCode;
 
     if (stdoutText) {
-      const jsonCandidate = stdoutText.startsWith("{")
-        ? stdoutText
-        : (stdoutText
-            .split(/\r?\n/)
-            .reverse()
-            .find((ln) => ln.trim().startsWith("{")) ?? "");
-
-      if (jsonCandidate) {
         try {
-          const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
+          const parsed = parseFinalObject(stdoutText);
           if (typeof parsed.session_id === "string" && parsed.session_id) {
             engineSessionId = parsed.session_id;
           }
@@ -131,19 +124,17 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
           if (typeof parsed.result === "string") {
             replyText = parsed.result.trim();
           }
-          if (parsed.is_error === true) {
+          if (parsed.type !== "result" || parsed.subtype !== "success" || parsed.is_error === true) {
             finalExit = finalExit || 1;
-            errorMessage = replyText || "claude returned is_error=true";
+            errorMessage = replyText || "Claude returned an unsuccessful result";
           }
           if (engineSessionId) {
             ctx.onSession?.(engineSessionId, observedModel);
           }
         } catch {
-          replyText = stdoutText;
+          finalExit ||= 1;
+          errorMessage = "invalid Claude final JSON";
         }
-      } else {
-        replyText = stdoutText;
-      }
     }
 
     if (finalExit !== 0 && !errorMessage) {

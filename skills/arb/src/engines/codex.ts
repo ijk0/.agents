@@ -135,6 +135,8 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
   let engineSessionId: string | null = ctx.resumeSessionId ?? null;
   let observedModel: string | null = null;
   let lastStreamReply = "";
+  let turnCompleted = false;
+  let turnFailure: string | null = null;
   const stderrChunks: string[] = [];
 
   const handleJsonLine = (line: string) => {
@@ -147,6 +149,15 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     try {
       const ev = JSON.parse(trimmed) as Record<string, unknown>;
       const type = String(ev.type || "");
+      if (type === "turn.started") {
+        turnCompleted = false;
+        lastStreamReply = "";
+      }
+      if (type === "turn.failed") {
+        const failure = ev.error as { message?: string } | undefined;
+        turnFailure = failure?.message || "Codex reported turn.failed";
+      }
+      if (type === "turn.completed") turnCompleted = true;
 
       if (typeof ev.thread_id === "string" && ev.thread_id) {
         engineSessionId = ev.thread_id;
@@ -176,7 +187,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
         ev.item && typeof ev.item === "object" ? (ev.item as Record<string, unknown>) : null;
       if (item) {
         const itemType = String(item.type || "");
-        if (itemType === "agent_message" && typeof item.text === "string") {
+        if (type === "item.completed" && itemType === "agent_message" && typeof item.text === "string") {
           lastStreamReply = item.text;
           appendResultLine(ctx.resultPath, `[codex:agent_message] (${item.text.length} chars)`);
           return;
@@ -216,6 +227,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     });
 
     if (child.pid) ctx.onSpawn?.(child.pid);
+    child.stdin.on("error", err => { if ((err as NodeJS.ErrnoException).code !== "EPIPE") reject(err); });
     child.stdin.write(promptText + reviewSuffix(ctx.role));
     child.stdin.end();
 
@@ -260,13 +272,13 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     if (file) observedModel = await readCodexTurnModel(file, file === previousRollout ? previousBytes : 0, startedAt);
   }
 
-  const errorMessage =
+  const errorMessage = turnFailure || (
     exitCode !== 0
       ? stderrChunks.join("").trim().slice(-600) || `codex exited with code ${exitCode}`
-      : null;
+      : !turnCompleted ? "Codex stream ended without turn.completed" : null);
 
   return {
-    exitCode,
+    exitCode: exitCode || (errorMessage ? 1 : 0),
     replyText,
     engineSessionId,
     observedModel,

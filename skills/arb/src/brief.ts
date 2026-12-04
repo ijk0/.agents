@@ -155,7 +155,7 @@ export function buildReviewBrief(opts: {
     `Under review: ${title}`,
     `Diff / target scope: ${opts.scope}`,
     "",
-    `This review brief and every brief it references live OUTSIDE the repo at absolute paths under \`${briefsDir}/\`; read them by absolute path -- the worktree contains none of them.`,
+    `Read this review brief under \`${briefsDir}/\` and the recorded task inputs at the absolute paths below. Check implementer claims against the worktree and original requirements.`,
     "Read-only: do not modify any files in the worktree or briefs directory. If you compile or run isolated test probes, write temporary artifacts ONLY under `$TMPDIR`.",
     "",
     "Do your best to find concrete, realistic reasons to REJECT the current change.",
