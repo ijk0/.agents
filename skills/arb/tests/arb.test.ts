@@ -134,6 +134,7 @@ if (mode === "sleep") {
 if (mode === "write_file" || mode === "write_missing_model") {
   fs.writeFileSync("app.txt", "v2-implemented\\n", "utf8");
 }
+if (mode === "ignored_missing_model") fs.writeFileSync("build/cache.bin", "old writer data");
 const reportedModel = process.env.MOCK_OBSERVED_MODEL || requestedModel;
 const sessionId = args[1] === "resume" ? args[args.length - 2] : "mock-" + process.pid;
 console.log(JSON.stringify({ type: "thread.started", thread_id: sessionId }));
@@ -141,7 +142,7 @@ const dir = path.join(process.env.CODEX_HOME, "sessions", "2026", "11", "27");
 fs.mkdirSync(dir, { recursive: true });
 const log = path.join(dir, "rollout-mock-" + sessionId + ".jsonl");
 if (!fs.existsSync(log)) fs.writeFileSync(log, JSON.stringify({type: "session_meta", payload: {padding:"x".repeat(30000)}}) + "\\n");
-if (mode !== "missing_model" && mode !== "write_missing_model") fs.appendFileSync(log, JSON.stringify({type: "turn_context", timestamp: new Date().toISOString(), payload: {model: reportedModel}}) + "\\n");
+if (!mode.endsWith("missing_model")) fs.appendFileSync(log, JSON.stringify({type: "turn_context", timestamp: new Date().toISOString(), payload: {model: reportedModel}}) + "\\n");
 if (args[1] === "resume" && (!args.includes('default_permissions="arb-worker"') ||
     !args.some(a => a.includes(JSON.stringify(candidateDir) + '="' + (process.env.EXPECT_SANDBOX === "read-only" ? "read" : "write") + '"')))) process.exit(9);
 
@@ -305,7 +306,13 @@ if (mode === "probe_ro") {
   }
 }
 
-if (process.env.CHECK_AGY_PROMPT && (!args.some(a => a.includes(process.env.CHECK_AGY_PROMPT)) || args.some(a => a.includes("UNIQUE_BRIEF_BODY")) || process.env.ARB_AGY_WORKER !== "1")) process.exit(9);
+if (process.env.CHECK_AGY_PROMPT) {
+  const dirs = args.flatMap((v,i) => v === "--add-dir" ? [args[i+1]] : []);
+  const frozen = path.join(dirs[0], "brief.md");
+  if (dirs.length !== 1 || !fs.statSync(dirs[0]).isDirectory() || !fs.readdirSync(dirs[0]).includes("brief.md") || !fs.readFileSync(frozen,"utf8").startsWith("UNIQUE_BRIEF_BODY") ||
+      !args.some(a => a.includes(frozen)) || args.some(a => a.includes("UNIQUE_BRIEF_BODY")) || process.env.ARB_AGY_WORKER !== "1") process.exit(9);
+  try { fs.readFileSync(process.env.CHECK_AGY_PROMPT); process.exit(9); } catch (error) { if (error.code !== "EPERM") throw error; }
+}
 const reply = mode === "empty" ? "" : (process.env.MOCK_AGY_REPLY || process.env.MOCK_REPLY || "ARB-VERDICT: ACCEPT\\nNo findings.");
 console.log(JSON.stringify({
   conversation_id: "agy-conv-999",
@@ -379,6 +386,203 @@ afterEach(() => {
 });
 
 describe("arb adjudication and worker lifecycle", () => {
+
+  for (const declared of [true, false]) test("required gates converge and bind consumer inputs, declared downstream=" + declared, () => {
+    const args = taskArgs("pipeline");
+    fs.writeFileSync(path.join(repoDir,".gitignore"),"products/\nreports/\n");
+    checked(["run","--role","implement",...args]);
+    checked(["review",...args]);
+    const producer = ["gate",...args,"--required","--output-dir","products","--expect-reports","1",
+      ...(declared ? ["--downstream-output","reports"] : []),"--","/bin/sh","-c",
+      "if test -f reports/tested || cat reports/tested >/dev/null 2>&1; then exit 9; fi; echo revision >> products/value; echo '<testsuite/>' > products/TEST-build.xml"];
+    const consumer = ["gate",...args,"--required","--output-dir","reports","--expect-reports","1","--","/bin/sh","-c",
+      "cat products/value > reports/tested && echo pass >> reports/history && echo '<testsuite/>' > reports/TEST-check.xml"];
+    checked(producer); checked(consumer);
+    if (!declared) {
+      expect(runArb(["accept",...args]).stderr).toContain("MISSING_FRESH_GATE");
+      checked(producer); checked(consumer);
+    }
+    checked(["accept",...args]);
+    const tested = fs.readFileSync(path.join(repoDir,"reports/tested"),"utf8");
+    checked(producer);
+    expect(fs.readFileSync(path.join(repoDir,"reports/tested"),"utf8")).toBe(tested);
+    expect(runArb(["accept",...args]).stderr).toContain("MISSING_FRESH_GATE");
+    checked(consumer);
+    expect(fs.readFileSync(path.join(repoDir,"reports/tested"),"utf8")).toBe(tested+"revision\n");
+    checked(["accept",...args]);
+  },20000);
+
+  test("a dead gate can retry its recorded output scope after all helpers have exited", async () => {
+    const args = taskArgs("recovery");
+    fs.writeFileSync(path.join(repoDir,".gitignore"),"out/\nsetting\n");
+    const setting = path.join(repoDir,"setting");
+    fs.writeFileSync(setting,"original");
+    checked(["run","--role","implement",...args]);
+    checked(["review",...args]);
+    const gate = ["gate",...args,"--required","--output-dir","out","--","/bin/sh","-c",
+      "echo wrote > out/partial; /bin/sleep 1"];
+    const parent = spawn(process.execPath,[ARB_BIN,...gate],{cwd:repoDir,env:{...process.env,ARB_HOME:arbHome},stdio:"ignore"});
+    const stopped = new Promise<void>(resolve=>parent.once("close",()=>resolve()));
+    const deadline = Date.now()+7000;
+    try {
+      while (!fs.existsSync(path.join(repoDir,"out/partial")) && Date.now()<deadline) await Bun.sleep(25);
+      expect(fs.existsSync(path.join(repoDir,"out/partial"))).toBe(true);
+    } finally { parent.kill("SIGTERM"); await stopped; }
+    const db = new Database(path.join(arbHome,"state.db"),{readonly:true});
+    try {
+      while (!db.query("SELECT 1 FROM gates WHERE status='failed'").get() && Date.now()<deadline) {
+        runArb(["reconcile","-C",repoDir]); await Bun.sleep(30);
+      }
+      expect(db.query("SELECT i.end_inputs FROM gates g JOIN gate_inputs i USING(gate_id) WHERE g.status='failed'").get()).toEqual({end_inputs:null});
+      expect(runArb(["accept",...args]).status).toBe(1);
+      expect(runArb(["gate",...args,"--output-dir","out","--","true"]).stderr).toContain("INPUT_DRIFT");
+      fs.writeFileSync(setting,"changed");
+      expect(runArb(gate).stderr).toContain("INPUT_DRIFT");
+      fs.writeFileSync(setting,"original");
+      checked(gate);
+      checked(["review",...args]);
+      checked(["accept",...args]);
+    } finally { db.close(); }
+  },20000);
+
+  test("every reviewer receives the host's exact protected-file changes", () => {
+    const args = taskArgs("protected");
+    const cfg = path.join(repoDir,".agents","skills","fixture");
+    fs.mkdirSync(cfg,{recursive:true});
+    fs.writeFileSync(path.join(cfg,"SKILL.md"),"old behavior\n");
+    fs.writeFileSync(path.join(cfg,"removed"),"obsolete");
+    fs.writeFileSync(path.join(repoDir,".mcp.json"),"{}\n");
+    expect(spawnSync("git",["add","."],{cwd:repoDir}).status).toBe(0);
+    expect(spawnSync("git",["commit","-qm","fixtures"],{cwd:repoDir}).status).toBe(0);
+    fs.writeFileSync(path.join(cfg,"SKILL.md"),"review these exact bytes\n");
+    fs.unlinkSync(path.join(cfg,"removed"));
+    fs.symlinkSync("SKILL.md",path.join(cfg,"link"));
+    fs.writeFileSync(path.join(cfg,"new"),Buffer.from([0,255,0]));
+    checked(["run","--role","implement",...args]);
+    const briefs = JSON.parse(checked(["review","--important","--json","--no-launch",...args]).stdout).reviewBriefs as string[];
+    expect(briefs).toHaveLength(2);
+    for (const file of briefs) {
+      const packet = fs.readFileSync(file,"utf8").split("## Host snapshot of protected project configuration\n")[1]!;
+      expect(packet).toContain("Every unlisted protected path is unchanged.");
+      const changes = packet.split("\n").filter(line=>line.startsWith('{"path":')).map(line=>JSON.parse(line));
+      const get = (name:string) => changes.find(c=>c.path===".agents/skills/fixture/"+name);
+      expect(get("SKILL.md")).toMatchObject({change:"modified",before:{text:"old behavior\n"},after:{text:"review these exact bytes\n"}});
+      expect(get("removed")).toMatchObject({change:"deleted",after:null});
+      expect(get("link")).toMatchObject({change:"added",after:{mode:"120000",text:"SKILL.md"}});
+      expect(get("new")).toMatchObject({change:"added",after:{base64:"AP8A"}});
+      expect(changes.some(c=>c.path===".mcp.json")).toBe(false);
+    }
+    const match = /git diff ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) --/.exec(fs.readFileSync(briefs[0]!, "utf8"));
+    expect(match).not.toBeNull();
+    const sandbox = createEngineSandbox({attemptId:"att-"+crypto.randomUUID(),engine:"pi",permissionMode:"read-only",
+      arbHome,skillDir:SKILL_DIR,worktree:repoDir,briefsRootDir:path.join(arbHome,"briefs"),briefPath:briefs[0]!});
+    try {
+      const wrapped = sandbox.wrapCommand(["/usr/bin/git","diff","--name-status","--no-renames",match![1]!,match![2]!,"--"],process.env);
+      const diff = spawnSync(wrapped.cmd[0]!,wrapped.cmd.slice(1),{cwd:repoDir,env:wrapped.env,encoding:"utf8"});
+      expect(diff.status,diff.stderr).toBe(0);
+      expect(diff.stdout).toContain("M\t.agents/skills/fixture/SKILL.md");
+      expect(diff.stdout).toContain("D\t.agents/skills/fixture/removed");
+      expect(diff.stdout).not.toContain(".mcp.json");
+    } finally { sandbox.cleanup(); }
+  },15000);
+
+  test("an unlaunched writer cannot anchor the root, and a stopped task can explicitly supersede it", () => {
+    const args = taskArgs("requirements"), first = args[3]!;
+    fs.writeFileSync(first,"# Never executed\nDiscarded launch.");
+    expect(runArb(["run","--role","implement",...args],{ARB_CODEX_BIN:path.join(tempRoot,"absent")}).status).toBe(1);
+    const approved = path.join(path.dirname(first),"v1.md");
+    fs.writeFileSync(approved,"# Original contract\nUse version one.");
+    const next = ["--task","requirements","--brief",approved,"-C",repoDir];
+    checked(["run","--role","implement",...next]);
+    const preview = (params:string[]) => {
+      const file = JSON.parse(checked(["review","--no-launch","--json",...params]).stdout).reviewBriefs[0];
+      return fs.readFileSync(file,"utf8");
+    };
+    expect(preview(next)).not.toContain("Discarded launch.");
+    const reject = ["reject",...next,"--subsystem","format","--kind","decision","--note","update contract"];
+    checked(reject);
+    expect(runArb([...reject,"--decision-id","second"]).status).toBe(2);
+    const replacement = path.join(path.dirname(first),"approved-v2.md");
+    fs.writeFileSync(replacement,"# Replacement contract\nUse version two.");
+    const originalBase = spawnSync("git",["rev-parse","HEAD"],{cwd:repoDir,encoding:"utf8"}).stdout.trim();
+    checked(["reset-stop","-C",repoDir,"--task","requirements","--brief",replacement]);
+    fs.writeFileSync(replacement,"later public edit");
+    const delta = path.join(path.dirname(first),"delta.md");
+    fs.writeFileSync(delta,"# Scoped work\nApply the current contract.");
+    const fix = ["--task","requirements","--brief",delta,"-C",repoDir];
+    checked(["run","--role","implement",...fix]);
+    const packet = preview(fix);
+    expect(packet).toContain("Use version two."); expect(packet).toContain("Apply the current contract.");
+    expect(packet).toContain("git diff "+originalBase);
+    expect(packet).not.toContain("Use version one."); expect(packet).not.toContain("later public edit");
+    checked(["review",...fix]); checked(["gate",...fix,"--","true"]); checked(["accept",...fix]);
+  },20000);
+
+  test("a surviving ignored input names its source attempt across commits and tasks", () => {
+    fs.writeFileSync(path.join(repoDir,".gitignore"),"build/\n");
+    fs.mkdirSync(path.join(repoDir,"build"));
+    fs.writeFileSync(path.join(repoDir,"build","keep"),"unrelated dependency");
+    const first = taskArgs("old-writer"), next = taskArgs("next-task");
+    const failed = runArb(["run","--role","implement","--json",...first],{MOCK_CODEX_BEHAVIOR:"ignored_missing_model"});
+    expect(failed.status).toBe(4);
+    const id = JSON.parse(failed.stdout).attempts[0].attempt_id;
+    expect(spawnSync("git",["add",".gitignore"],{cwd:repoDir}).status).toBe(0);
+    expect(spawnSync("git",["commit","-qm","new baseline"],{cwd:repoDir}).status).toBe(0);
+    checked(["run","--role","debug_fix",...next]);
+    const denied = runArb(["review","--no-launch",...next]);
+    expect(denied.stderr).toContain("UNKNOWN_WRITER_FAMILY");
+    expect(denied.stderr).toContain(id); expect(denied.stderr).toContain("build/cache.bin");
+    fs.unlinkSync(path.join(repoDir,"build","cache.bin"));
+    checked(["run","--role","debug_fix",...next]);
+    checked(["review","--no-launch",...next]);
+    expect(fs.existsSync(path.join(repoDir,"build","keep"))).toBe(true);
+  },12000);
+
+  test("declared dependency links into system tools work and retargeting invalidates the receipt", () => {
+    const args = taskArgs("toolchain");
+    const tools = path.join(tempRoot,"toolchain");
+    fs.mkdirSync(tools);
+    const link = path.join(tools,"runner");
+    fs.symlinkSync("/bin/sh",link);
+    fs.symlinkSync("optional-file",path.join(tools,"optional-link"));
+    checked(["run","--role","implement",...args]); checked(["review",...args]);
+    const gate = ["gate",...args,"--read-dir",tools,"--",link,"-c","echo pass"];
+    checked(gate); checked(["accept",...args]);
+    fs.writeFileSync(path.join(tools,"optional-file"),"available");
+    expect(runArb(["accept",...args]).stderr).toContain("MISSING_FRESH_GATE");
+    checked(gate);
+    fs.unlinkSync(link); fs.symlinkSync("/bin/bash",link);
+    expect(runArb(["accept",...args]).stderr).toContain("MISSING_FRESH_GATE");
+    checked(gate); checked(["accept",...args]);
+    const undeclared = path.join(tempRoot,"ordinary-file");
+    fs.writeFileSync(undeclared,"fixture"); fs.symlinkSync(undeclared,path.join(tools,"unlisted"));
+    expect(runArb(gate).stderr).toContain("declare the resolved dependency");
+  },15000);
+
+  test("schema 5 preserves the accepted decision but requires new receipts for another acceptance", () => {
+    const args = taskArgs("upgrade");
+    checked(["run","--role","implement",...args]);
+    checked(["review",...args]);
+    const required = ["gate",...args,"--required","--","true"];
+    checked(required); checked(["accept",...args]);
+    const legacy = new Database(path.join(arbHome,"state.db"));
+    const oldTask = legacy.query("SELECT status,latest_write_attempt_id,review_round FROM tasks").get();
+    try {
+      legacy.exec("DROP TABLE task_contracts; ALTER TABLE gate_inputs DROP COLUMN guard_hash; ALTER TABLE gate_inputs DROP COLUMN hidden_outputs; ALTER TABLE gate_inputs DROP COLUMN visible_hash; ALTER TABLE review_legs DROP COLUMN candidate_tree_hash; PRAGMA user_version=5");
+    } finally { legacy.close(); }
+    checked(["status","--json",...args]);
+    const upgraded = new Database(path.join(arbHome,"state.db"),{readonly:true});
+    try {
+      expect(upgraded.query("PRAGMA user_version").get()).toEqual({user_version:6});
+      expect(upgraded.query("SELECT status,latest_write_attempt_id,review_round FROM tasks").get()).toEqual(oldTask);
+      expect(upgraded.query("SELECT is_required FROM gates").get()).toEqual({is_required:1});
+    } finally { upgraded.close(); }
+    expect(runArb(["accept",...args]).stderr).toContain("MISSING_FRESH_GATE");
+    checked(required);
+    expect(runArb(["accept",...args]).stderr).toContain("MISSING_REVIEW_PROVENANCE");
+    checked(["review",...args]); checked(["accept",...args]);
+  },15000);
+
 
   test("a fix retains the original contract, attached input and task-wide required gate", () => {
     const args = taskArgs("repair");
@@ -507,15 +711,15 @@ describe("arb adjudication and worker lifecycle", () => {
     checked(["gate",...args,"--","true"]);
   }, 15_000);
 
-  test("unknown writer with a surviving session can be cancelled after both parents exit", async () => {
+  for (const role of ["implement","explore"]) test(role + " can be cancelled after both parents exit with a live helper", async () => {
     const args = taskArgs(), marker = path.join(tempRoot,"helper-pid");
-    const row = JSON.parse(checked(["run","--role","implement","--detach","--json",...args],
+    const row = JSON.parse(checked(["run","--role",role,"--detach","--json",...args],
       {MOCK_CODEX_BEHAVIOR:"orphan_fixture",MEMBER_PID_FILE:marker}).stdout);
     try {
       const deadline = Date.now()+7000;
       while (!fs.existsSync(marker) && Date.now()<deadline) await Bun.sleep(25);
       expect(fs.existsSync(marker)).toBe(true);
-      expect(runArb(["reject",...args,"--kind","case","--subsystem","fixture","--note","active writer"]).stderr).toContain("WRITE_LOCKED");
+      if (role === "implement") expect(runArb(["reject",...args,"--kind","case","--subsystem","fixture","--note","active writer"]).stderr).toContain("WRITE_LOCKED");
       process.kill(row.pid,"SIGKILL");
       fs.writeFileSync(marker+".release","done");
       const db = new Database(path.join(arbHome,"state.db"),{readonly:true});
@@ -524,7 +728,7 @@ describe("arb adjudication and worker lifecycle", () => {
         while (spawnSync("/bin/ps",["-p",String(engine_pid)]).status === 0 && Date.now()<deadline) await Bun.sleep(25);
         expect(spawnSync("/bin/ps",["-p",String(engine_pid)]).status).not.toBe(0);
       } finally { db.close(); }
-      expect(runArb(["gate",...args,"--","true"]).stderr).toContain("WRITE_LOCKED");
+      expect(runArb(["run","--role","implement",...args]).stderr).toContain(role === "implement" ? "WRITE_LOCKED" : "READER_ACTIVE");
       checked(["cancel",row.attempt_id]);
       expect(spawnSync("/bin/ps",["-p",fs.readFileSync(marker,"utf8")]).status).not.toBe(0);
       checked(["run","--role","implement",...args]);
@@ -1034,6 +1238,7 @@ exec /usr/bin/git "$@"
     const brief = taskArgs()[3]!;
     try {
       const round = db.beginReview({
+        treeHash: computeTreeHash(root),
         projectSlug: computeProjectSlug(root), taskId: "startup", worktree: root, required: 1, writerId: null,
         legs: [{ role: "cold_review", briefPath: brief, briefSha256: hashFileSha256(brief), route: {model:"gpt-6.2-astra",effort:"max"} }],
       });
@@ -1075,7 +1280,7 @@ exec /usr/bin/git "$@"
       })) {
         for (const column of columns) legacy.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
       }
-      legacy.exec("DROP TABLE IF EXISTS review_legs; PRAGMA user_version=0");
+      legacy.exec("DROP TABLE IF EXISTS review_legs; DROP TABLE task_contracts; DROP TABLE gate_inputs; PRAGMA user_version=0");
     } finally { legacy.close(); }
 
     const db = new ArbDatabase(arbHome);

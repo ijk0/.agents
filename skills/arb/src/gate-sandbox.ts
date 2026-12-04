@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { containsPath, overlappingTrees } from "./tree.ts";
+import { macGateSystemRoots } from "./inputs.ts";
 
 function ignoredOutput(root: string, directory: string): boolean {
   const rel = path.relative(root, directory);
@@ -13,15 +14,20 @@ function ignoredOutput(root: string, directory: string): boolean {
   return ignored.status === 0 && tracked.status === 0 && !tracked.stdout;
 }
 
-export function gateSandbox(root: string, cwd: string, arbHome: string, command: string[], outputs: string[], reportDir?: string, readDirs: string[] = []) {
-  const allowed = new Set<string>();
-  for (const arg of outputs) {
+export function gateSandbox(root: string, cwd: string, arbHome: string, command: string[], outputs: string[], reportDir?: string, readDirs: string[] = [], stages: {later?: string[]; downstream?: string[]} = {}) {
+  const downstream = stages.downstream ?? [];
+  if (downstream.length && process.platform !== "darwin") throw new Error("--downstream-output requires the macOS gate sandbox");
+  const outputPath = (arg: string) => {
     const dir = path.resolve(cwd, arg);
     if (!ignoredOutput(root, dir)) throw new Error("gate output must be an ignored directory without tracked files: " + dir);
-    allowed.add(dir);
-  }
+    return dir;
+  };
+  const allowed = new Set(outputs.map(outputPath));
+  const reserved = downstream.map(outputPath);
+  const hidden = [...new Set([...(stages.later ?? []), ...reserved])];
   for (const item of ["build", "dist", "target", ...(reportDir ? [reportDir] : [])]) {
     const dir = path.resolve(cwd, item);
+    if (item !== reportDir && [...allowed, ...hidden, ...readDirs.map(read => path.resolve(cwd, read))].some(p => overlappingTrees(p, dir))) continue;
     if ((fs.existsSync(dir) || item === reportDir) && ignoredOutput(root, dir)) allowed.add(dir);
   }
 
@@ -48,7 +54,10 @@ export function gateSandbox(root: string, cwd: string, arbHome: string, command:
       }
     }
   }
-  for (const dir of allowed) {
+  if (reserved.some(dir => [...allowed].some(output => overlappingTrees(dir,output)))) {
+    throw new Error("a downstream output overlaps this gate's own output");
+  }
+  for (const dir of [...allowed,...reserved]) {
     let ancestor = dir;
     while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
     if (fs.realpathSync(ancestor) !== ancestor || overlappingTrees(dir, state)) {
@@ -64,7 +73,7 @@ export function gateSandbox(root: string, cwd: string, arbHome: string, command:
       LC_ALL: process.env.LC_ALL, CI: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
     };
     const system = process.platform === "darwin"
-      ? ["/System/Library", "/Library/Apple", "/Library/Developer", "/Library/Java/JavaVirtualMachines", "/Applications/Xcode.app", "/usr", "/bin", "/sbin", "/opt/homebrew", "/nix/store", "/private/etc", "/dev"]
+      ? macGateSystemRoots
       : ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/nix/store"];
     const git = spawnSync("git", ["-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"], {encoding:"utf8"});
     const readable = [root, ...system, ...(git.status === 0 ? [fs.realpathSync(git.stdout.trimEnd())] : [])];
@@ -79,6 +88,8 @@ export function gateSandbox(root: string, cwd: string, arbHome: string, command:
         fs.existsSync("/System/Library/Sandbox/Profiles/dyld-support.sb")
           ? '(import "dyld-support.sb")' : '(allow file-read* (literal "/"))',
         "(allow file-read* " + rules([...readable, ...writable, ...reads]) + ")",
+        ...(hidden.length ? ["(deny file-read* file-read-metadata " + rules(hidden) + ")",
+          "(allow file-read* file-read-metadata " + rules([...writable, ...reads]) + ")"] : []),
         "(allow file-write* " + rules(writable) + ' (literal "/dev/null"))',
         "(deny file-read* file-write* " + rules(secrets) + ")",
       ].join("\n");
@@ -95,7 +106,7 @@ export function gateSandbox(root: string, cwd: string, arbHome: string, command:
     const args = process.platform === "darwin"
       ? [process.execPath, path.resolve(import.meta.dir, "../bin/arb"), "_gate-command", cwd, ...prefix, ...command]
       : ["/bin/sh", "-c", 'IFS= read -r ready && [ "$ready" = ready ] && exec "$@"', "arb-gate", ...prefix, ...command];
-    return { args, cwd: process.platform === "darwin" ? "/" : cwd,
+    return { args, hidden, cwd: process.platform === "darwin" ? "/" : cwd,
       env, outputs:[...allowed], reads:[...reads].sort(), cleanup: () => fs.rmSync(scratch, {recursive:true,force:true}) };
   } catch (err) {
     fs.rmSync(scratch, {recursive:true,force:true});

@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
 import { resolveWorktree } from "./tree.ts";
+import { projectConfigNames } from "./inputs.ts";
 
 export interface EngineSandbox {
   roTmpDir: string;
@@ -97,9 +98,13 @@ export function createEngineSandbox(opts: {
 
   const sandboxExecBin = "/usr/bin/sandbox-exec";
   const input = fs.realpathSync(opts.briefPath);
+  const inputDir = path.dirname(input);
+  const privateInputDir = inputDir === path.join(arbHome, "logs", "inputs", opts.attemptId) ? inputDir : roTmpDir;
   const roots = [worktreeReal, toDataVolumePath(worktreeReal)].map(escapeRegex).join("|");
-  const protectedRe = `^(${roots})(/[^/]+)*/([.]git|[.]claude|[.]codex|[.]gemini|[.]pi|[.]agents|[.]mcp[.]json)(/|$)`;
-  const projectConfig = `^(${roots})(/[^/]+)*/([.]claude|[.]codex|[.]gemini|[.]pi|[.]agents|[.]mcp[.]json)(/|$)`;
+  const protectedNames = projectConfigNames.map(name => name.replaceAll(".", "[.]")).join("|");
+  const prefix = `^(${roots})(/[^/]+)*/`;
+  const protectedRe = prefix + `([.]git|${protectedNames})(/|$)`;
+  const projectConfig = prefix + `(${protectedNames})(/|$)`;
   const hostHome = os.homedir();
   const privatePaths = [".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".kube", ".docker/config.json",
     ".config/gh", ".config/gcloud", ".codex", ".pi", ...(opts.engine === "claude" ? [] : [".claude"]),
@@ -125,6 +130,10 @@ export function createEngineSandbox(opts: {
         "-D", `PROJECT_CONFIG_RE=${projectConfig}`,
         "-D", `PRIVATE_RE=${credentials}`,
         "-D", `INPUT_REAL=${input}`,
+        "-D", `INPUT_DIR=${inputDir}`,
+        "-D", `INPUT_DIR_DATA=${toDataVolumePath(inputDir)}`,
+        "-D", `PRIVATE_INPUT_DIR=${privateInputDir}`,
+        "-D", `PRIVATE_INPUT_DIR_DATA=${toDataVolumePath(privateInputDir)}`,
         "-D", `INPUT_DATA=${toDataVolumePath(input)}`,
         "-D", `CLAUDE_PROJECTS_RE=${escapeRegex(claudeProjectsReal)}`,
         "-D", `CLAUDE_PROJECT_RE=${claudeProjectRe}`,

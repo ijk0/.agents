@@ -39,3 +39,5 @@
   (subpath (param "BRIEFS_REAL")) (subpath (param "BRIEFS_DATA"))
   (regex (param "PRIVATE_RE")) (regex (param "PROJECT_CONFIG_RE")))
 (allow file-read* (literal (param "INPUT_REAL")) (literal (param "INPUT_DATA")))
+(allow file-read-metadata (literal (param "INPUT_DIR")) (literal (param "INPUT_DIR_DATA")))
+(allow file-read* (literal (param "PRIVATE_INPUT_DIR")) (literal (param "PRIVATE_INPUT_DIR_DATA")))

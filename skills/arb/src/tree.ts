@@ -11,6 +11,7 @@ export interface CandidateTree {
   files: FileMap;
   submodules: string[];
   git: boolean;
+  gitTree?: string;
   clean: boolean;
 }
 
@@ -154,7 +155,7 @@ export function captureTree(worktree: string, requireSubmodules = false): Candid
         if (!gitlinks.has(name)) throw new Error(`SUBMODULE_UNAVAILABLE: ${name}`);
       }
     }
-    return {hash: hash.digest("hex"), files, submodules, git: true, clean};
+    return {hash: hash.digest("hex"), files, submodules, git: true, gitTree:treeOid, clean};
   } finally {
     try {
       fs.rmSync(tmpIndex, { force: true });

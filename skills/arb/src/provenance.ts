@@ -52,13 +52,22 @@ export function contributingFamilies(
   latest: AttemptRecord,
   base: FileMap,
   current: FileMap,
-): Set<ModelFamily> {
+) {
   const families = new Set<ModelFamily>();
-  const include = (w: Pick<WriterHistory, "requested_model" | "observed_model">) => {
-    families.add(classifyModelFamily(w.requested_model));
-    families.add(w.observed_model ? classifyModelFamily(w.observed_model) : "other");
+  const unknown = new Map<string, { count: number; examples: string[] }>();
+  const include = (w: Pick<WriterHistory, "attempt_id" | "requested_model" | "observed_model">, file: string) => {
+    const requested = classifyModelFamily(w.requested_model);
+    const observed = w.observed_model ? classifyModelFamily(w.observed_model) : "other";
+    families.add(requested);
+    families.add(observed);
+    if (requested === "other" || observed === "other") {
+      const entry = unknown.get(w.attempt_id) ?? { count: 0, examples: [] };
+      entry.count++;
+      if (entry.examples.length < 3) entry.examples.push(file);
+      unknown.set(w.attempt_id, entry);
+    }
   };
-  include(latest);
+  include(latest, "(current writer)");
   type Step = { value: string | null; writer?: WriterHistory };
   const paths = new Map<string, Step[]>();
   for (const [name, old] of fileChanges(base, current)) paths.set(name, [{ value: old }]);
@@ -79,7 +88,7 @@ export function contributingFamilies(
     if (!retained.has(row)) continue;
     if (row.changes === null) {
       // Historical or crashed attempts with no path evidence remain conservative.
-      if (row.task_id === latest.task_id || paths.size) include(row);
+      if (row.task_id === latest.task_id || paths.size) include(row, "(historical file evidence unavailable)");
       continue;
     }
     for (const [name, before, after] of JSON.parse(row.changes) as FileDelta[]) {
@@ -95,7 +104,8 @@ export function contributingFamilies(
   }
   for (const [name, stack] of paths) {
     move(stack, current[name] ?? null);
-    for (const step of stack) if (step.writer) include(step.writer);
+    const label = name.startsWith("\0") ? "ignored input " + JSON.stringify(name.slice(1)) : JSON.stringify(name);
+    for (const step of stack) if (step.writer) include(step.writer, label);
   }
-  return families;
+  return { families, unknown };
 }

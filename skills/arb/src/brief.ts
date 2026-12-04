@@ -117,10 +117,16 @@ export function nextReviewBriefPath(implBriefPath: string, suffixTag = "review")
   return candidate;
 }
 
+export function contractAppendix(text: string): string {
+  return "\n\n## Host-approved root contract\n\n" + text;
+}
+
 export function buildReviewBrief(opts: {
   skillDir: string;
   implBriefPath: string;
   rootBriefPath?: string;
+  approvedRoot?: { path: string; text: string };
+  protectedEvidence?: string;
   replyPath: string;
   scope: string;
   extraFilePath?: string;
@@ -166,21 +172,28 @@ export function buildReviewBrief(opts: {
     sections.push("", "## Standing Reviewer Protocol (`agents/reviewer/SKILL.md`)", "", reviewerProtocol);
   }
 
+  sections.push("", "## Original Task Brief");
+  if (opts.approvedRoot) {
+    const root = opts.approvedRoot;
+    sections.push(`(${JSON.stringify(root.path)}, host-approved replacement)`, "", root.text);
+    const appendix = contractAppendix(root.text);
+    const delta = implText.endsWith(appendix) ? implText.slice(0, -appendix.length) : implText;
+    if (delta.trim() !== root.text.trim()) sections.push("", "## Current Writer Brief", `(\`${implAbs}\`)`, "", delta.trim());
+  } else {
+    if (opts.rootBriefPath && opts.rootBriefPath !== implAbs) {
+      sections.push(`(\`${opts.rootBriefPath}\`)`, "", fs.readFileSync(opts.rootBriefPath,"utf8").trim(), "", "## Current Fix Brief");
+    }
+    sections.push(`(\`${implAbs}\`)`, "", implText.trim());
+  }
   sections.push(
-    "",
-    "## Original Task Brief",
-    ...(opts.rootBriefPath && opts.rootBriefPath !== implAbs ? [
-      `(\`${opts.rootBriefPath}\`)`, "", fs.readFileSync(opts.rootBriefPath,"utf8").trim(), "", "## Current Fix Brief",
-    ] : []),
-    `(\`${implAbs}\`)`,
-    "",
-    implText.trim(),
     "",
     "## Implementer's Conclusion (treat all 'verified' claims as unverified hypotheses)",
     `(\`${replyAbs}\`)`,
     "",
     replyText.trim(),
   );
+
+  if (opts.protectedEvidence) sections.push("", opts.protectedEvidence);
 
   if (opts.extraFilePath) {
     const extraAbs = path.resolve(opts.extraFilePath);

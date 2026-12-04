@@ -80,9 +80,6 @@ export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResu
     if (ctx.resumeSessionId) {
       rawCmd.push("--conversation", ctx.resumeSessionId);
     }
-    if (ctx.originalBriefPath && path.dirname(ctx.originalBriefPath) !== path.dirname(ctx.briefPath)) {
-      rawCmd.push("--add-dir", path.dirname(ctx.originalBriefPath));
-    }
 
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: privateHome, ARB_AGY_WORKER: "1" };
     delete env.ANTIGRAVITY_APP_DATA_DIR;

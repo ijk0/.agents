@@ -56,6 +56,7 @@ import {
 } from "./quota.ts";
 import { captureTree, computeProjectSlug, computeTreeHash, containsPath, reviewBase, resolveWorktree } from "./tree.ts";
 import { ignoredInputs } from "./inputs.ts";
+import { protectedReviewEvidence } from "./review-evidence.ts";
 import { superviseGate, witnessSession } from "./process-tree.ts";
 import { runAgyEngine } from "./engines/agy.ts";
 import { runClaudeEngine } from "./engines/claude.ts";
@@ -99,11 +100,11 @@ ${h("Usage:")}
   ${c("arb status")} [--task <id>] [-C <dir>] [--all] [--json]
   ${c("arb reconcile")} [-C <dir>] [--all] [--abandon-dead] [--json]
 
-  ${c("arb gate")} --task <id> [-C <dir>] [--required] [--timeout <sec>] [--read-dir <dependency>]... [--output-dir <ignored-dir>]... [--report-dir <dir>] [--expect-reports <N>] -- <command...>
+  ${c("arb gate")} --task <id> [-C <dir>] [--required] [--timeout <sec>] [--read-dir <dependency>]... [--output-dir <ignored-dir>]... [--downstream-output <ignored-dir>]... [--report-dir <dir>] [--expect-reports <N>] -- <command...>
   ${c("arb accept")} --task <id> [-C <dir>] [--important] [--json]
   ${c("arb reject")} --task <id> [-C <dir>] --subsystem <name> --kind <kind> --note <text> [--decision-id <id>]
   ${c("arb resolve-review")} <dissenting-attempt-id> --note <host-ruling> [--task <id>] [-C <dir>]
-  ${c("arb reset-stop")} --task <id> [-C <dir>]
+  ${c("arb reset-stop")} --task <id> [-C <dir>] [--brief <approved-replacement.md>]
 `;
   process.stdout.write(text);
 }
@@ -114,6 +115,7 @@ function parseFlags(argv: string[]): {
   passthrough: string[];
   outputDirs: string[];
   readDirs: string[];
+  downstreamOutputs: string[];
   inputFiles: string[];
 } {
   const positionals: string[] = [];
@@ -121,6 +123,7 @@ function parseFlags(argv: string[]): {
   let passthrough: string[] = [];
   const outputDirs: string[] = [];
   const readDirs: string[] = [];
+  const downstreamOutputs: string[] = [];
   const inputFiles: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -140,10 +143,13 @@ function parseFlags(argv: string[]): {
       flags.help = true;
       continue;
     }
-    if (/^--(?:read-dir|output-dir|input-file)(?:=|$)/.test(arg)) {
+    if (/^--(?:read-dir|output-dir|input-file|downstream-output)(?:=|$)/.test(arg)) {
       const dir = arg.includes("=") ? arg.slice(arg.indexOf("=")+1) : argv[++i];
       if (!dir || dir.startsWith("--")) throw new Error(arg + " requires a path");
-      (arg.startsWith("--read-dir") ? readDirs : arg.startsWith("--input-file") ? inputFiles : outputDirs).push(dir);
+      if (arg.startsWith("--downstream-output")) downstreamOutputs.push(dir);
+      else if (arg.startsWith("--read-dir")) readDirs.push(dir);
+      else if (arg.startsWith("--input-file")) inputFiles.push(dir);
+      else outputDirs.push(dir);
       continue;
     }
     if (arg.startsWith("--")) {
@@ -190,7 +196,7 @@ function parseFlags(argv: string[]): {
     positionals.push(arg);
   }
 
-  return { positionals, flags, passthrough, outputDirs, readDirs, inputFiles };
+  return { positionals, flags, passthrough, outputDirs, readDirs, inputFiles, downstreamOutputs };
 }
 
 function inferTaskIdFromBrief(briefPath: string): string {
@@ -415,7 +421,7 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
     }
     if (!db.bindAttemptPid(attemptId, process.pid)) return 1;
     const writer = attempt.permission_mode === "workspace-write";
-    if (writer) {
+    if (!attempt.live_read) {
       const guard = spawn(process.execPath, [path.join(skillDir,"bin/arb"), "_witness", String(process.pid)], {stdio:"ignore"});
       witness = guard.pid;
       if (!witness) throw new Error("unable to start the worker session witness");
@@ -484,7 +490,7 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       res = await runPiEngine(engineCtx);
     }
 
-    if (writer) await db.waitForWriterChildren(attempt, witness);
+    if (!attempt.live_read) await db.waitForChildren(attempt, witness);
     const end = attempt.live_read ? null : captureTree(attempt.worktree, !!attempt.review_round);
     const inputs = end?.git && (writer || attempt.review_round) ? ignoredInputs(attempt.worktree, end.submodules) : {};
     if (attempt.review_round && end) db.checkReviewCandidate(attempt, end, inputs);
@@ -513,7 +519,7 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
     const msg = err instanceof Error ? err.message : String(err);
     const attempt = db.getAttempt(attemptId);
     if (attempt) {
-      if (attempt.permission_mode === "workspace-write") await db.waitForWriterChildren(attempt, witness);
+      if (!attempt.live_read) await db.waitForChildren(attempt, witness);
       let endTree = "";
       let evidence = {};
       try {
@@ -875,15 +881,17 @@ async function cmdReview(
     const isThreeWay = Boolean(flags["three-way"] || task?.required_reviews === 3);
     const reviewInput = writer ? db.frozenBrief(writer) : implArtifacts.briefPath;
     const root = db.rootWriter(projectSlug, taskId);
-    const rootBriefPath = root ? db.frozenBrief(root) : undefined;
+    const approvedRoot = db.currentContract(projectSlug, taskId) ?? undefined;
+    const rootBriefPath = root && !approvedRoot ? db.frozenBrief(root) : undefined;
     const replyPath = writer ? db.rawReplyBackupPath(writer.attempt_id) :
       typeof flags.reply === "string" ? path.resolve(flags.reply) : implArtifacts.replyPath;
     if (writer && typeof flags.reply === "string" && hashFileSha256(flags.reply) !== hashFileSha256(replyPath)) {
       throw new ArbGuardError("REPLY_MISMATCH", "the supplied reply differs from the writer's recorded conclusion");
     }
-    const base = root?.base_rev || writer?.base_rev || (typeof flags.base === "string" ? flags.base : reviewBase(worktree));
-    const fullScope = base
-      ? `From the repository root inspect git diff ${base} and git ls-files --others --exclude-standard. Include staged, unstaged, untracked and checked-out submodule changes recursively.`
+    const base = approvedRoot?.base || root?.base_rev || writer?.base_rev || (typeof flags.base === "string" ? flags.base : reviewBase(worktree));
+    const tree = captureTree(worktree,true);
+    const fullScope = tree.gitTree && base
+      ? `From the repository root run \`git diff ${base} ${tree.gitTree} --\`. These immutable Git objects include staged, unstaged and non-ignored untracked files. Use \`git ls-files --others --exclude-standard\` for navigation. Inspect checked-out submodule changes recursively.`
       : "Inspect the files in the full candidate directory against the original requirements.";
     const scope = [fullScope, typeof flags.base === "string" && flags.base !== base ? "Additional comparison: " + flags.base : "",
       typeof flags.scope === "string" ? flags.scope : ""].filter(Boolean).join("\n");
@@ -893,18 +901,15 @@ async function cmdReview(
       typeof flags["impl-family"] === "string"
         ? (flags["impl-family"] as ModelFamily)
         : undefined;
-    const tree = captureTree(worktree,true);
     const inputs = tree.git ? ignoredInputs(worktree,tree.submodules) : {};
     if (writer) db.assertCandidate(writer,tree,inputs,true);
+    const protectedEvidence = protectedReviewEvidence(worktree, base, tree);
     const writers = db.writerFamilies(projectSlug, taskId, tree, inputs);
     if (explicitImplFam) {
       if (!["gpt", "claude", "gemini", "deepseek"].includes(explicitImplFam)) {
         throw new ConfigValidationError(`unknown implementer family "${explicitImplFam}"`);
       }
       writers.add(explicitImplFam);
-    }
-    if (writers.has("other")) {
-      throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "an unidentified writer may still contribute to this tree");
     }
     const eligible = (model: string) => {
       const family = classifyModelFamily(model);
@@ -971,6 +976,7 @@ async function cmdReview(
       skillDir: ctx.skillDir,
       implBriefPath: reviewInput,
       rootBriefPath,
+      approvedRoot, protectedEvidence,
       replyPath,
       scope,
       extraFilePath,
@@ -984,6 +990,7 @@ async function cmdReview(
         skillDir: ctx.skillDir,
         implBriefPath: reviewInput,
         rootBriefPath,
+        approvedRoot, protectedEvidence,
         replyPath,
         scope,
         extraFilePath,
@@ -998,6 +1005,7 @@ async function cmdReview(
         skillDir: ctx.skillDir,
         implBriefPath: reviewInput,
         rootBriefPath,
+        approvedRoot, protectedEvidence,
         replyPath,
         scope,
         extraFilePath,
@@ -1055,6 +1063,7 @@ async function cmdReview(
     }
 
     const reviewRound = db.beginReview({
+      treeHash: tree.hash,
       projectSlug,
       taskId,
       worktree,
@@ -1172,7 +1181,7 @@ function cmdReconcile(flags: Record<string, string | boolean>): number {
   }
 }
 
-async function cmdGate(flags: Record<string, string | boolean>, passthrough: string[], outputDirs: string[], readDirs: string[]): Promise<number> {
+async function cmdGate(flags: Record<string, string | boolean>, passthrough: string[], outputDirs: string[], readDirs: string[], downstreamOutputs: string[]): Promise<number> {
   const taskId = typeof flags.task === "string" ? flags.task : "";
   if (!taskId) {
     throw new Error(
@@ -1195,6 +1204,7 @@ async function cmdGate(flags: Record<string, string | boolean>, passthrough: str
       expectReports,
       outputDirs,
       readDirs,
+      downstreamOutputs,
       timeoutSec: flags.timeout === undefined ? undefined : timeoutSeconds(flags.timeout),
       required: Boolean(flags.required),
     });
@@ -1299,7 +1309,7 @@ function cmdResetStop(flags: Record<string, string | boolean>): number {
   const projectSlug = computeProjectSlug(worktree);
   const db = new ArbDatabase();
   try {
-    db.resetStopRule(projectSlug, taskId);
+    db.resetStopRule(projectSlug, taskId, typeof flags.brief === "string" ? flags.brief : undefined);
     process.stdout.write(`[arb] stop rule cleared for task=${taskId} (marked important=1)\n`);
     return 0;
   } finally {
@@ -1471,7 +1481,7 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
     }
     if (argv[0] === "_gate-command") return await superviseGate(argv[1]!, argv.slice(2));
 
-    const { positionals, flags, passthrough, outputDirs, readDirs, inputFiles } = parseFlags(argv);
+    const { positionals, flags, passthrough, outputDirs, readDirs, inputFiles, downstreamOutputs } = parseFlags(argv);
     if (flags["no-color"]) {
       process.env.ARB_NO_COLOR = "1";
     } else if (flags.color) {
@@ -1485,6 +1495,7 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
     const sub = positionals[0] || "config";
     const rest = positionals.slice(1);
     if (sub !== "run" && inputFiles.length) throw new Error("--input-file applies to arb run");
+    if (sub !== "gate" && downstreamOutputs.length) throw new Error("--downstream-output applies to arb gate");
     if (sub === "run" || sub === "review" || sub === "wait") {
       timeoutSeconds(flags.timeout);
       if (flags.detach && flags["kill-on-timeout"]) throw new Error("--kill-on-timeout requires a foreground wait");
@@ -1529,7 +1540,7 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
       case "reconcile":
         return cmdReconcile(flags);
       case "gate":
-        return await cmdGate(flags, passthrough, outputDirs, readDirs);
+        return await cmdGate(flags, passthrough, outputDirs, readDirs, downstreamOutputs);
       case "accept":
         return cmdAccept(flags);
       case "reject":

@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { ArbDatabase, ArbGuardError, generateId, type GateRecord } from "./db.ts";
-import { captureTree, computeProjectSlug, resolveWorktree } from "./tree.ts";
-import { declaredDigest, digestInputs, ignoredInputs } from "./inputs.ts";
+import { captureTree, computeProjectSlug, containsPath, resolveWorktree } from "./tree.ts";
+import { candidateDirectories, declaredDigest, digestInputs, gateViewHash, ignoredInputs } from "./inputs.ts";
 import { gateSandbox } from "./gate-sandbox.ts";
 
 function findTestXmlFiles(rootDir: string): string[] {
@@ -41,6 +41,7 @@ export async function runHostGate(opts: {
   expectReports?: number;
   outputDirs?: string[];
   readDirs?: string[];
+  downstreamOutputs?: string[];
   timeoutSec?: number;
   required?: boolean;
 }): Promise<{ gate: GateRecord; summaryLines: string[] }> {
@@ -60,6 +61,9 @@ export async function runHostGate(opts: {
   const gateId = generateId("gate");
   const logPath = path.join(opts.db.logsDir, `${gateId}.log`);
   const markerPath = path.join(opts.db.logsDir, `${gateId}.start`);
+  const policy = JSON.stringify([runDir, opts.commandArgs, opts.reportDir ?? null, opts.expectReports ?? null,
+    [...new Set(opts.outputDirs ?? [])].sort(), ...(opts.readDirs?.length ? [[...new Set(opts.readDirs)].sort()] : []),
+    ...(opts.downstreamOutputs?.length ? [{downstream:[...new Set(opts.downstreamOutputs)].sort()}] : [])]);
 
   // Reserve the gate and supersede the previous result before any fallible I/O.
   opts.db.db.transaction(() => {
@@ -68,8 +72,7 @@ export async function runHostGate(opts: {
       gateId, taskId: opts.taskId, projectSlug, worktree: realWorktree,
       command: JSON.stringify(opts.commandArgs), logPath, startedAtMs: Date.now(),
       required: opts.required,
-      policy: JSON.stringify([runDir, opts.commandArgs, opts.reportDir ?? null, opts.expectReports ?? null,
-        [...new Set(opts.outputDirs ?? [])].sort(), ...(opts.readDirs?.length ? [[...new Set(opts.readDirs)].sort()] : [])]),
+      policy,
     });
   }).immediate();
   let preTreeHash = "";
@@ -83,14 +86,17 @@ export async function runHostGate(opts: {
     preTreeHash = tree.hash;
     const inputs = tree.git ? ignoredInputs(realWorktree, tree.submodules) : {};
     const task = opts.db.getTask(projectSlug,opts.taskId);
-    if (task?.latest_write_attempt_id) opts.db.assertCandidate(opts.db.getAttempt(task.latest_write_attempt_id)!, tree, inputs);
+    if (task?.latest_write_attempt_id) opts.db.assertCandidate(opts.db.getAttempt(task.latest_write_attempt_id)!, tree, inputs, false, policy);
     opts.db.db.query("UPDATE gates SET start_tree_hash=?, tree_hash=? WHERE gate_id=?")
       .run(preTreeHash, preTreeHash, gateId);
-    sandbox = gateSandbox(realWorktree, runDir, opts.db.arbHome, opts.commandArgs, opts.outputDirs ?? [], opts.reportDir, opts.readDirs);
+    const hidden = task ? opts.db.laterGateOutputs(task, policy) : [];
+    sandbox = gateSandbox(realWorktree, runDir, opts.db.arbHome, opts.commandArgs, opts.outputDirs ?? [], opts.reportDir, opts.readDirs,
+      {later: hidden, downstream: opts.downstreamOutputs});
     const deps = declaredDigest(sandbox.reads);
     const inputHash = digestInputs(inputs,sandbox.outputs);
-    opts.db.db.query("INSERT INTO gate_inputs(gate_id,outputs,reads,dependencies,input_hash) VALUES(?,?,?,?,?)")
-      .run(gateId, JSON.stringify(sandbox.outputs), JSON.stringify(sandbox.reads), deps, inputHash);
+    const guardHash = gateViewHash(inputs, candidateDirectories(realWorktree), sandbox.outputs, []);
+    opts.db.db.query("INSERT INTO gate_inputs(gate_id,outputs,reads,dependencies,input_hash,guard_hash,hidden_outputs) VALUES(?,?,?,?,?,?,?)")
+      .run(gateId, JSON.stringify(sandbox.outputs), JSON.stringify(sandbox.reads), deps, inputHash, guardHash, JSON.stringify(sandbox.hidden));
     const logFd = fs.openSync(logPath, "w");
     let spawnError: string | undefined;
     let exitCode: number;
@@ -150,14 +156,20 @@ export async function runHostGate(opts: {
     const end = captureTree(realWorktree,true);
     const postTreeHash = end.hash;
     const after = end.git ? ignoredInputs(realWorktree,end.submodules) : {};
-    if (inputHash !== digestInputs(after,sandbox.outputs) || deps !== declaredDigest(sandbox.reads)) {
+    const dirs = candidateDirectories(realWorktree);
+    if (guardHash !== gateViewHash(after, dirs, sandbox.outputs, []) || deps !== declaredDigest(sandbox.reads)) {
       throw new ArbGuardError("INPUT_DRIFT","build inputs changed during the gate");
     }
-    if (preTreeHash === postTreeHash) opts.db.db.query("UPDATE gate_inputs SET end_inputs=? WHERE gate_id=?").run(digestInputs(after),gateId);
-    const scanRoot = opts.reportDir
-      ? path.resolve(runDir, opts.reportDir)
-      : runDir;
-    const xmlFiles = findTestXmlFiles(scanRoot);
+    if (preTreeHash === postTreeHash) {
+      const visible = gateViewHash(after, dirs, sandbox.hidden, [...sandbox.outputs, ...sandbox.reads]);
+      opts.db.db.query("UPDATE gate_inputs SET end_inputs=?,visible_hash=? WHERE gate_id=?")
+        .run(digestInputs(after), visible, gateId);
+    }
+    const reportRoots = opts.reportDir ? [path.resolve(runDir, opts.reportDir)] :
+      opts.outputDirs?.length ? opts.outputDirs.map(dir => path.resolve(runDir,dir)) : [runDir];
+    const xmlFiles = new Set(reportRoots.flatMap(findTestXmlFiles).filter(file =>
+      !sandbox!.hidden.some(dir => containsPath(dir,file)) ||
+      [...sandbox!.reads,...sandbox!.outputs].some(dir => containsPath(dir,file))));
 
     let freshReports = 0;
     let staleReports = 0;

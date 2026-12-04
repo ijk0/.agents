@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { EngineRunContext } from "./types.ts";
 import { resolveWorktree } from "../tree.ts";
-import { gitPaths } from "../inputs.ts";
+import { gitPaths, projectConfigNames } from "../inputs.ts";
 
 const routeKeys = [
   "model_provider",
@@ -112,7 +112,7 @@ export function codexRuntime(
     }
   }
   if (git.status === 0) protectSubmodules(repo);
-  for (const name of [".codex", ".claude", ".gemini", ".pi", ".agents", ".mcp.json"]) {
+  for (const name of projectConfigNames) {
     permissions[path.join(repo, name)] = "deny";
     permissions[path.join(repo, "**", name)] = "deny";
   }

@@ -39,7 +39,7 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
       "--strict-mcp-config",
       "--dangerously-skip-permissions",
       "--add-dir",
-      path.dirname(ctx.originalBriefPath ?? ctx.briefPath),
+      path.dirname(ctx.briefPath),
     ];
 
     if (ctx.permissionMode === "read-only") {

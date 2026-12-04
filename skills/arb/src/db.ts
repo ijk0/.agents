@@ -12,13 +12,13 @@ import {
   type ModelFamily,
   type PermissionMode,
 } from "./config.ts";
-import { canonicalBriefPath, hashFileSha256, isAcceptanceReview, parseReviewVerdict, type ReviewVerdict } from "./brief.ts";
+import { canonicalBriefPath, contractAppendix, hashFileSha256, isAcceptanceReview, parseReviewVerdict, type ReviewVerdict } from "./brief.ts";
 import { attemptProcesses, birthStamp, type ProcessIdentity } from "./process-tree.ts";
-import { computeProjectSlug, computeTreeHash, overlappingTrees, resolveWorktree } from "./tree.ts";
+import { computeProjectSlug, computeTreeHash, containsPath, overlappingTrees, resolveWorktree, reviewBase } from "./tree.ts";
 import type { EngineRunResult } from "./engines/types.ts";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { captureTree, type CandidateTree } from "./tree.ts";
-import { declaredDigest, digestInputs, fileChanges, ignoredInputs, revisionFiles, type FileMap, type FileDelta } from "./inputs.ts";
+import { candidateDirectories, declaredDigest, digestInputs, fileChanges, gateViewHash, ignoredInputs, revisionFiles, type FileMap, type FileDelta } from "./inputs.ts";
 import { contributingFamilies, type WriterHistory } from "./provenance.ts";
 
 export type AttemptStatus = "running" | "completed" | "failed" | "unknown" | "cancelled";
@@ -73,6 +73,7 @@ export interface ReviewLegRecord {
   write_attempt_id: string | null;
   family: ModelFamily | null;
   min_effort: string | null;
+  candidate_tree_hash: string | null;
   created_at: string;
 }
 
@@ -443,12 +444,37 @@ export class ArbDatabase {
       );
     `);
     if (version.user_version < 5) this.db.exec("PRAGMA user_version=5");
+    if (version.user_version < 6) this.db.exec(`
+      ALTER TABLE gate_inputs ADD COLUMN visible_hash TEXT;
+      ALTER TABLE gate_inputs ADD COLUMN guard_hash TEXT;
+      ALTER TABLE gate_inputs ADD COLUMN hidden_outputs TEXT NOT NULL DEFAULT '[]';
+      CREATE TABLE task_contracts (
+        revision INTEGER PRIMARY KEY, project_slug TEXT NOT NULL, task_id TEXT NOT NULL,
+        brief_path TEXT NOT NULL, content BLOB NOT NULL, sha256 TEXT NOT NULL, base_rev TEXT NOT NULL,
+        recorded_at TEXT NOT NULL
+      );
+      ALTER TABLE review_legs ADD COLUMN candidate_tree_hash TEXT;
+      PRAGMA user_version=6;
+    `);
   }
 
   rootWriter(project: string, task: string): AttemptRecord | null {
     return this.db.query(`SELECT a.* FROM attempts a JOIN attempt_inputs i USING(attempt_id)
+      LEFT JOIN writer_snapshots s USING(attempt_id)
       WHERE a.project_slug=? AND a.task_id=? AND a.permission_mode='workspace-write'
+        AND (a.status='completed' OR (a.engine_pid IS NOT NULL AND (s.changes IS NULL OR s.changes!='[]')))
       ORDER BY a.rowid LIMIT 1`).get(project, task) as AttemptRecord | null;
+  }
+
+  currentContract(project: string, task: string) {
+    const row = this.db.query(`SELECT brief_path, content, sha256, base_rev FROM task_contracts
+      WHERE project_slug=? AND task_id=? ORDER BY revision DESC LIMIT 1`).get(project,task) as
+      {brief_path:string;content:Uint8Array;sha256:string;base_rev:string}|null;
+    if (!row) return null;
+    if (crypto.createHash("sha256").update(row.content).digest("hex") !== row.sha256) {
+      throw new ArbGuardError("BRIEF_MISMATCH", "the stored replacement contract failed its hash check");
+    }
+    return {path:row.brief_path,text:Buffer.from(row.content).toString("utf8"),sha256:row.sha256,base:row.base_rev};
   }
 
   private provenanceFiles(tree: CandidateTree, ignored: FileMap, worktree: string): FileMap {
@@ -470,7 +496,7 @@ export class ArbDatabase {
     return {changes:fileChanges(before, this.provenanceFiles(tree, ignored, row.worktree)), ignoredHash:digestInputs(ignored)};
   }
 
-  assertCandidate(writer: AttemptRecord, tree: CandidateTree, ignored: FileMap, activeGate = false): void {
+  assertCandidate(writer: AttemptRecord, tree: CandidateTree, ignored: FileMap, activeGate = false, retryPolicy?: string): void {
     if (writer.end_tree_hash !== tree.hash) throw new ArbGuardError("TREE_HASH_DRIFT", "worktree changed since implementation");
     const baseline = this.db.query("SELECT end_inputs FROM writer_snapshots WHERE attempt_id=?")
       .get(writer.attempt_id) as {end_inputs:string|null}|null;
@@ -478,6 +504,22 @@ export class ArbDatabase {
     const previous = this.db.query(`SELECT i.end_inputs FROM gates g JOIN gate_inputs i USING(gate_id)
       WHERE g.write_attempt_id=? AND i.end_inputs IS NOT NULL ORDER BY g.rowid DESC LIMIT 1`).get(writer.attempt_id) as {end_inputs:string}|null;
     if (digestInputs(ignored) === (previous?.end_inputs ?? baseline.end_inputs)) return;
+    if (retryPolicy) {
+      // Only reconcile can mark an interrupted command after all its processes
+      // have drained. A newly supplied output scope cannot authorize existing drift.
+      const last = this.db.query(`SELECT g.policy,g.start_tree_hash,g.error_message,i.outputs,i.input_hash,i.guard_hash,i.reads,i.dependencies
+        FROM gates g JOIN gate_inputs i USING(gate_id) WHERE g.write_attempt_id=?
+        ORDER BY g.rowid DESC LIMIT 1`).get(writer.attempt_id) as
+        {policy:string;start_tree_hash:string;error_message:string;outputs:string;input_hash:string;guard_hash:string|null;reads:string;dependencies:string}|null;
+      if (last?.policy === retryPolicy && last.start_tree_hash === tree.hash &&
+          last.error_message === "gate owner exited without completion") {
+        const outputs = JSON.parse(last.outputs) as string[];
+        const guardMatches = last.guard_hash
+          ? gateViewHash(ignored, candidateDirectories(writer.worktree), outputs, []) === last.guard_hash
+          : digestInputs(ignored, outputs) === last.input_hash;
+        if (guardMatches && declaredDigest(JSON.parse(last.reads), last.guard_hash === null) === last.dependencies) return;
+      }
+    }
     if (activeGate) {
       const live = this.db.query(`SELECT i.* FROM gates g JOIN gate_inputs i USING(gate_id)
         WHERE g.write_attempt_id=? AND g.status='running' ORDER BY g.rowid DESC LIMIT 1`).get(writer.attempt_id) as {outputs:string;input_hash:string}|null;
@@ -775,9 +817,14 @@ export class ArbDatabase {
       }
       let round: string | null = null;
       if (reviewer && attachments.length) throw new ArbGuardError("REVIEW_BRIEF_MISMATCH", "attach review inputs when generating the registered brief");
-      const content = writer || reviewer || attachments.length
-        ? Buffer.concat([fs.readFileSync(opts.briefPath), ...attachments]) : null;
-      const briefSha256 = content ? crypto.createHash("sha256").update(content).digest("hex") : null;
+      const dispatch = fs.readFileSync(opts.briefPath);
+      const contract = writer ? this.currentContract(opts.projectSlug,opts.taskId) : null;
+      const parts = [dispatch, ...attachments];
+      if (contract && crypto.createHash("sha256").update(dispatch).digest("hex") !== contract.sha256) {
+        parts.push(Buffer.from(contractAppendix(contract.text)));
+      }
+      const content = Buffer.concat(parts);
+      const briefSha256 = crypto.createHash("sha256").update(content).digest("hex");
       if (reviewer) {
         round = opts.reviewRound ?? task.review_round;
         if (!round) {
@@ -794,6 +841,7 @@ export class ArbDatabase {
             `role ${opts.role} is not registered for review round ${round}; start a new round with 'arb review'`,
           );
         }
+        if (!reg.candidate_tree_hash) throw new ArbGuardError("MISSING_REVIEW_PROVENANCE", "run arb review to capture the host's protected-file evidence");
         if (canonicalBriefPath(opts.briefPath) !== canonicalBriefPath(reg.brief_path) || briefSha256 !== reg.brief_sha256) {
           throw new ArbGuardError(
             "REVIEW_BRIEF_MISMATCH",
@@ -804,7 +852,7 @@ export class ArbDatabase {
           throw new ArbGuardError("REVIEW_ROUTE_MISMATCH", "retry the registered family and minimum effort or start a new review round");
         }
       }
-      if (content) this.db.query("INSERT INTO attempt_inputs VALUES (?,?)").run(attemptId, content);
+      this.db.query("INSERT INTO attempt_inputs VALUES (?,?)").run(attemptId, content);
       if (writer || reviewer) {
         this.db.query(`UPDATE tasks SET review_round=?, status=CASE
           WHEN status='accepted' OR (status='rejected' AND ?) THEN 'open' ELSE status END
@@ -892,7 +940,7 @@ export class ArbDatabase {
     this.db.query("INSERT OR IGNORE INTO attempt_members VALUES (?,?,?)").run(attemptId, pid, born);
   }
 
-  async waitForWriterChildren(row: AttemptRecord, witness?: number): Promise<void> {
+  async waitForChildren(row: AttemptRecord, witness?: number): Promise<void> {
     // The worker remains the reservation owner until its engine's helpers drain.
     const worker = process.pid;
     while (true) {
@@ -1334,14 +1382,22 @@ export class ArbDatabase {
     if (!latest) return new Set();
     const candidate = tree ?? captureTree(latest.worktree);
     const root = this.rootWriter(projectSlug, taskId);
-    const revision = root?.base_rev || latest.base_rev;
+    const revision = this.currentContract(projectSlug,taskId)?.base || root?.base_rev || latest.base_rev;
     const base = candidate.git && revision ? revisionFiles(latest.worktree, revision, new Set(candidate.submodules)) : Object.create(null);
     const rows = this.db.query(`SELECT a.*, s.changes, s.start_inputs, s.end_inputs FROM attempts a
       LEFT JOIN writer_snapshots s USING(attempt_id) WHERE a.permission_mode='workspace-write' AND
       (a.worktree=?1 OR substr(a.worktree,1,length(?1)+1)=?1||'/' OR substr(?1,1,length(a.worktree)+1)=a.worktree||'/')
       ORDER BY a.rowid`).all(latest.worktree) as WriterHistory[];
     const inputs = ignored ?? (candidate.git ? ignoredInputs(latest.worktree,candidate.submodules) : {});
-    return contributingFamilies(rows, latest, base, this.provenanceFiles(candidate, inputs, latest.worktree));
+    const { families, unknown } = contributingFamilies(rows, latest, base, this.provenanceFiles(candidate, inputs, latest.worktree));
+    if (unknown.size) {
+      const detail = [...unknown].map(([id, entry]) => {
+        const more = entry.count - entry.examples.length;
+        return id + " " + entry.examples.join(", ") + (more ? ` (+${more} more)` : "");
+      }).join("; ");
+      throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "unidentified contributions remain: " + detail);
+    }
+    return families;
   }
   beginReview(opts: {
     projectSlug: string;
@@ -1349,6 +1405,7 @@ export class ArbDatabase {
     worktree: string;
     required: number;
     writerId: string | null;
+    treeHash: string;
     legs: { role: string; briefPath: string; briefSha256: string; route: {model: string; effort: string} }[];
   }): string {
     if (!opts.legs.length) {
@@ -1363,12 +1420,15 @@ export class ArbDatabase {
       if (task.latest_write_attempt_id !== opts.writerId) {
         throw new ArbGuardError("REVIEW_SUPERSEDED", "implementation changed during dispatch");
       }
+      if (opts.writerId && this.getAttempt(opts.writerId)?.end_tree_hash !== opts.treeHash) {
+        throw new ArbGuardError("TREE_HASH_DRIFT", "the review snapshot differs from the writer's candidate");
+      }
       const now = new Date().toISOString();
       const round = generateId("review");
       for (const leg of opts.legs) {
         this.db.query(`INSERT INTO review_legs
-          (review_round, project_slug, task_id, role, brief_path, brief_sha256, write_attempt_id, created_at, family, min_effort)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+          (review_round, project_slug, task_id, role, brief_path, brief_sha256, write_attempt_id, created_at, family, min_effort, candidate_tree_hash)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
           round,
           opts.projectSlug,
           opts.taskId,
@@ -1379,6 +1439,7 @@ export class ArbDatabase {
           now,
           classifyModelFamily(leg.route.model),
           leg.route.effort,
+          opts.treeHash,
         );
       }
       this.db.query(`UPDATE tasks SET review_round=?, required_reviews=?, important=MAX(important,?),
@@ -1397,13 +1458,17 @@ export class ArbDatabase {
       const task = this.getTask(opts.projectSlug, opts.taskId);
       if (task?.latest_write_attempt_id && !["rejected","stopped"].includes(task.status)) {
         this.assertCandidate(this.getAttempt(task.latest_write_attempt_id)!, tree, inputs);
+        const dirs = candidateDirectories(opts.worktree);
         for (const gate of this.applicableGates(task)) {
           if (gate.status !== "passed") continue;
           const proof = this.db.query("SELECT * FROM gate_inputs WHERE gate_id=?").get(gate.gate_id) as
-            {reads:string; outputs:string; dependencies:string; input_hash:string; end_inputs:string|null}|null;
-          if (!proof?.end_inputs || digestInputs(inputs,JSON.parse(proof.outputs)) !== proof.input_hash ||
+            {reads:string; outputs:string; hidden_outputs:string; dependencies:string; visible_hash:string|null; end_inputs:string|null}|null;
+          // The receipt can exclude only paths hidden when this command ran.
+          const hidden: string[] = JSON.parse(proof?.hidden_outputs ?? "[]");
+          if (!proof?.end_inputs || !proof.visible_hash ||
+              gateViewHash(inputs, dirs, hidden, [...JSON.parse(proof.outputs), ...JSON.parse(proof.reads)]) !== proof.visible_hash ||
               declaredDigest(JSON.parse(proof.reads)) !== proof.dependencies) {
-            throw new ArbGuardError("MISSING_FRESH_GATE","gate inputs changed; run the registered check again");
+            throw new ArbGuardError("MISSING_FRESH_GATE", `rerun gate ${gate.gate_id} with its registered arguments ${gate.command}`);
           }
         }
       }
@@ -1412,6 +1477,23 @@ export class ArbDatabase {
     } finally {
       this.releaseGateLock(opts.worktree, reservation);
     }
+  }
+
+  laterGateOutputs(task: TaskRecord, policy: string): string[] {
+    if (!task.latest_write_attempt_id || process.platform !== "darwin") return [];
+    // Registration order is stable across retries. Consumers can see producer
+    // outputs. A producer cannot read a later stage's private files on a retry.
+    const rows = this.db.query(`WITH stages AS (
+      SELECT policy,MIN(rowid) AS first_run FROM gates WHERE project_slug=?1 AND task_id=?2 GROUP BY policy
+    ) SELECT DISTINCT g.policy=?3 AS own, i.outputs FROM gates g JOIN gate_inputs i USING(gate_id) JOIN stages s ON s.policy=g.policy
+      WHERE g.project_slug=?1 AND g.task_id=?2 AND g.write_attempt_id=?4
+      AND s.first_run>=(SELECT first_run FROM stages WHERE policy=?3)`)
+      .all(task.project_slug, task.task_id, policy, task.latest_write_attempt_id) as {own:number; outputs:string}[];
+    const owned = rows.filter(row => row.own).flatMap(row => JSON.parse(row.outputs) as string[]);
+    const later = rows.filter(row => !row.own).flatMap(row => JSON.parse(row.outputs) as string[]);
+    // Reusing a shared build directory on a diagnostic gate never removes it
+    // from its original producer. Both gates bind its bytes in their receipts.
+    return [...new Set(later)].filter(dir => !owned.some(owner => containsPath(owner, dir)));
   }
 
   private applicableGates(task: TaskRecord): GateRecord[] {
@@ -1450,6 +1532,7 @@ export class ArbDatabase {
     }
     const registeredByRole = new Map(registeredLegs.map((leg) => [leg.role, leg]));
     for (const reg of registeredLegs) {
+      if (reg.candidate_tree_hash !== currentTree) throw new ArbGuardError("MISSING_REVIEW_PROVENANCE", "run arb review to capture the current host snapshot");
       if (reg.write_attempt_id !== writer.attempt_id) {
         throw new ArbGuardError("MISSING_REVIEW_PROVENANCE", "review round is not bound to the latest implementation; run 'arb review' again");
       }
@@ -1610,10 +1693,21 @@ export class ArbDatabase {
     }).immediate();
   }
 
-  resetStopRule(projectSlug: string, taskId: string): void {
-    const reset = this.db.query(`UPDATE tasks SET status='open', important=1, latest_write_attempt_id=NULL,
-      review_round=NULL, updated_at=? WHERE project_slug=? AND task_id=? AND status='stopped'`)
-      .run(new Date().toISOString(), projectSlug, taskId);
-    if (!reset.changes) throw new ArbGuardError("TASK_NOT_STOPPED", taskId);
+  resetStopRule(projectSlug: string, taskId: string, replacement?: string): void {
+    const file = replacement ? fs.realpathSync(replacement) : undefined;
+    const bytes = file ? fs.readFileSync(file) : undefined;
+    if (bytes && !bytes.toString("utf8").trim()) throw new ArbGuardError("MISSING_BRIEF", "the replacement contract is empty");
+    const task = this.getTask(projectSlug,taskId);
+    const base = bytes && task ? this.currentContract(projectSlug,taskId)?.base ||
+      this.rootWriter(projectSlug,taskId)?.base_rev || reviewBase(task.worktree) : "";
+    this.db.transaction(() => {
+      const now = new Date().toISOString();
+      const reset = this.db.query(`UPDATE tasks SET status='open', important=1, latest_write_attempt_id=NULL,
+        review_round=NULL, updated_at=? WHERE project_slug=? AND task_id=? AND status='stopped'`)
+        .run(now, projectSlug, taskId);
+      if (!reset.changes) throw new ArbGuardError("TASK_NOT_STOPPED", taskId);
+      if (file && bytes) this.db.query(`INSERT INTO task_contracts(project_slug,task_id,brief_path,content,sha256,base_rev,recorded_at)
+        VALUES(?,?,?,?,?,?,?)`).run(projectSlug,taskId,file,bytes,crypto.createHash("sha256").update(bytes).digest("hex"),base,now);
+    }).immediate();
   }
 }
