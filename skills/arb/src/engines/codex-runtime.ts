@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { EngineRunContext } from "./types.ts";
-import { resolveWorktree } from "../tree.ts";
+import { containsPath, resolveWorktree } from "../tree.ts";
 import { gitPaths, projectConfigNames } from "../inputs.ts";
 
 const routeKeys = [
@@ -101,20 +101,63 @@ export function codexRuntime(
   });
   if (git.status === 0) permissions[fs.realpathSync(git.stdout.trimEnd())] = "read";
   permissions[path.join(repo, ".git")] = "read";
-  function protectSubmodules(root: string) {
-    for (const entry of gitPaths(root, ["ls-files", "--stage", "-z"])) {
-      if (!entry.startsWith("160000 ")) continue;
-      const child = path.join(root, entry.slice(entry.indexOf("\t") + 1));
-      permissions[path.join(child, ".git")] = "read";
-      if (fs.existsSync(path.join(child, ".git")) && fs.realpathSync(child) === child) {
-        protectSubmodules(child);
+  const privateRoots = Object.keys(permissions).filter(dir => permissions[dir] === "deny");
+  const indexedRepos = new Set([repo]);
+  function protectRepository(directory: string) {
+    const dirs = spawnSync("git", ["-C", directory, "rev-parse", "--path-format=absolute",
+      "--show-toplevel", "--absolute-git-dir", "--git-common-dir"], {encoding:"utf8"});
+    if (dirs.status !== 0) return;
+    const [root, ...metadata] = dirs.stdout.trimEnd().split("\n");
+    if (root !== directory) return;
+    for (const dir of metadata) {
+      const real = fs.realpathSync(dir);
+      if (real !== repo && containsPath(repo, real) && !privateRoots.some(root => containsPath(root, real))) {
+        permissions[real] = "read";
+      }
+    }
+    // Also reserve markers of indexed submodules awaiting initialization.
+    let entries: string[];
+    try {
+      entries = gitPaths(directory, ["ls-files", "--stage", "-z"]);
+    } catch (err) {
+      if (indexedRepos.has(directory)) throw err;
+      // Its existing Git metadata is already read-only. An optional fixture's
+      // incomplete index cannot supply any additional submodule reservations.
+      return;
+    }
+    for (const tracked of entries) {
+      if (tracked.startsWith("160000 ")) {
+        const child = path.join(directory, tracked.slice(tracked.indexOf("\t") + 1));
+        permissions[path.join(child, ".git")] = "read";
+        if (indexedRepos.has(directory)) indexedRepos.add(child);
       }
     }
   }
-  if (git.status === 0) protectSubmodules(repo);
+  // Native read rules require literal roots. Include ignored and untracked
+  // repositories, which do not appear as gitlinks in the parent index.
+  function protectGitMetadata(directory: string) {
+    const children: string[] = [];
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.name.toLowerCase() === ".git") {
+        if (entry.isSymbolicLink()) {
+          permissions[file] = "deny";
+          continue;
+        }
+        permissions[file] = "read";
+        protectRepository(directory);
+      } else if (entry.isDirectory() && permissions[file] !== "deny" && !projectConfigNames.includes(entry.name.toLowerCase())) {
+        children.push(file);
+      }
+    }
+    // Classify the parent's gitlinks before visiting any child, in either readdir order.
+    for (const child of children) protectGitMetadata(child);
+  }
+  if (ctx.permissionMode === "workspace-write") protectGitMetadata(repo);
   for (const name of projectConfigNames) {
     permissions[path.join(repo, name)] = "deny";
     permissions[path.join(repo, "**", name)] = "deny";
+    permissions[path.join(repo, "**", name, "**")] = "deny";
   }
   const rules = Object.entries(permissions).map(([key, value]) =>
     JSON.stringify(key) + "=" + JSON.stringify(value)

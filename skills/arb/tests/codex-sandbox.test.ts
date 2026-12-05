@@ -25,6 +25,14 @@ test.skipIf(process.platform !== "darwin" || !codex)(
       fs.writeFileSync(path.join(repo, "source"), "candidate");
       fs.mkdirSync(path.join(repo, "pkg"));
       fs.writeFileSync(path.join(repo, "pkg", ".mcp.json"), "{}");
+      const config = path.join(repo, "pkg", ".claude", "deep");
+      fs.mkdirSync(config, { recursive: true });
+      fs.writeFileSync(path.join(config, "settings.json"), "{}");
+      const embedded = path.join(repo, "pkg", "vendor");
+      expect(spawnSync("git", ["init", "-q", embedded]).status).toBe(0);
+      expect(spawnSync("git", ["-C", embedded, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "commit", "--allow-empty", "-qm", "fixture"]).status).toBe(0);
+      fs.writeFileSync(path.join(embedded, ".git", "index"), "incomplete index");
       for (const permissionMode of ["read-only", "workspace-write"] as const) {
         const runtime = codexRuntime({
           attemptId: "att-" + permissionMode,
@@ -37,6 +45,10 @@ test.skipIf(process.platform !== "darwin" || !codex)(
           'cat "$1/source" "$2" >/dev/null || exit 1',
           'cat "$3" >/dev/null 2>&1 && exit 2',
           'cat "$1/pkg/.mcp.json" >/dev/null 2>&1 && exit 3',
+          'cat "$1/pkg/.claude/deep/settings.json" >/dev/null 2>&1 && exit 5',
+          'if ( : >> "$1/pkg/.claude/deep/settings.json" ) 2>/dev/null; then exit 6; fi',
+          'git -C "$1/pkg/vendor" rev-parse --verify HEAD >/dev/null || exit 7',
+          'if ( : >> "$1/pkg/vendor/.git/config" ) 2>/dev/null; then exit 8; fi',
           'touch "$4/own-scratch" || exit 4',
           'if touch "$1/new-source" 2>/dev/null; then echo writable; else echo read-only; fi',
         ].join("\n");
@@ -64,6 +76,10 @@ test.skipIf(process.platform !== "darwin" || !codex)(
         expect(run.status, run.stderr).toBe(0);
         expect(run.stdout.trim()).toBe(permissionMode === "workspace-write" ? "writable" : "read-only");
       }
+      const head = spawnSync("git", ["-C", embedded, "rev-parse", "HEAD"], {encoding:"utf8"}).stdout.trim();
+      expect(spawnSync("git", ["-C", repo, "update-index", "--add", "--cacheinfo", "160000", head, "pkg/vendor"]).status).toBe(0);
+      expect(() => codexRuntime({ attemptId:"att-tracked", arbHome, briefPath, worktree:repo,
+        permissionMode:"workspace-write" }, client)).toThrow(/index/i);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

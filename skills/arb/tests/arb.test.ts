@@ -939,6 +939,20 @@ describe("arb adjudication and worker lifecycle", () => {
     }
   },15000);
 
+  test("a Codex writer starts with an ignored embedded repository whose index is incomplete", () => {
+    const nested = path.join(repoDir, "build", "fixture");
+    fs.writeFileSync(path.join(repoDir, ".gitignore"), "build/\n");
+    expect(spawnSync("git", ["init", "-q", nested]).status).toBe(0);
+    expect(spawnSync("git", ["-C", nested, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+      "commit", "--allow-empty", "-qm", "fixture"]).status).toBe(0);
+    const index = path.join(nested, ".git/index");
+    fs.writeFileSync(index, "incomplete index");
+    expect(spawnSync("git", ["-C", nested, "ls-files", "--stage"]).status).not.toBe(0);
+    checked(["run", "--role", "implement", ...taskArgs("ignored-index")], {MOCK_CODEX_BEHAVIOR:"write_file"});
+    expect(fs.readFileSync(path.join(repoDir, "app.txt"), "utf8")).toBe("v2-implemented\n");
+    expect(fs.readFileSync(index, "utf8")).toBe("incomplete index");
+  }, 10000);
+
   test("concurrent first opens all finish schema initialization", async () => {
     const ledger=path.join(tempRoot,"initialization");
     const module=path.join(SKILL_DIR,"src/db.ts");
