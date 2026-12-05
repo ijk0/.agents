@@ -137,6 +137,7 @@ if (mode === "write_file" || mode === "write_missing_model" || mode === "write_t
   fs.writeFileSync("app.txt", "v2-implemented\\n", "utf8");
 }
 if (mode === "ignored_missing_model") fs.writeFileSync("build/cache.bin", "old writer data");
+if (mode === "fix_ignored_input") fs.writeFileSync("fixture.config", "fixed input");
 const reportedModel = process.env.MOCK_OBSERVED_MODEL || requestedModel;
 const sessionId = args[1] === "resume" ? args[args.length - 2] : "mock-" + process.pid;
 console.log(JSON.stringify({ type: "thread.started", thread_id: sessionId }));
@@ -581,7 +582,7 @@ describe("arb adjudication and worker lifecycle", () => {
     checked(["status","--json",...args]);
     const upgraded = new Database(path.join(arbHome,"state.db"),{readonly:true});
     try {
-      expect(upgraded.query("PRAGMA user_version").get()).toEqual({user_version:6});
+      expect(upgraded.query("PRAGMA user_version").get()).toEqual({user_version:7});
       expect(upgraded.query("SELECT status,latest_write_attempt_id,review_round FROM tasks").get()).toEqual(oldTask);
       expect(upgraded.query("SELECT is_required FROM gates").get()).toEqual({is_required:1});
     } finally { upgraded.close(); }
@@ -1137,6 +1138,70 @@ describe("arb adjudication and worker lifecycle", () => {
     expect(accept().status).toBe(0);
   }, 30_000);
 
+  test("same candidate keeps dissent and rulings across writers and host build products", () => {
+    fs.writeFileSync(path.join(repoDir, ".gitignore"), "products/\nfixture.config\n");
+    fs.writeFileSync(path.join(repoDir, "fixture.config"), "original input");
+    const args = taskArgs("same-candidate");
+    const write = (mode = "ok") => checked(["run", "--role", "implement", ...args], {MOCK_CODEX_BEHAVIOR: mode});
+    const review = (verdict: string) => JSON.parse(checked(["review", "--json", ...args],
+      {MOCK_REPLY:"Fixture review\nARB-VERDICT: " + verdict}).stdout).attempts[0];
+    const gate = () => checked(["gate", ...args, "--output-dir", "products", "--", "/bin/sh", "-c",
+      "echo build >> products/runs"]);
+    const accept = () => runArb(["accept", "--json", ...args]);
+    write("write_file");
+    const original = review("REJECT");
+    gate();
+    write();
+    const second = review("ACCEPT-WITH-FIXES");
+    gate();
+    write();
+    review("ACCEPT");
+    gate();
+    expect(accept().stderr).toContain("UNRESOLVED_REVIEW");
+    checked(["resolve-review", original.attempt_id, "--note", "first host ruling"]);
+    expect(accept().stderr).toContain(second.attempt_id);
+    checked(["resolve-review", second.attempt_id, "--note", "second host ruling"]);
+    expect(JSON.parse(accept().stdout).hostRulings.map((r: {note:string}) => r.note).sort())
+      .toEqual(["first host ruling", "second host ruling"]);
+    write("fix_ignored_input");
+    review("ACCEPT");
+    gate();
+    expect(JSON.parse(accept().stdout).hostRulings).toEqual([]);
+  }, 30000);
+
+  test("an approved replacement contract scopes previous dissent on the same files", () => {
+    const args = taskArgs("replace-dissent");
+    checked(["run", "--role", "implement", ...args]);
+    checked(["review", ...args], {MOCK_REPLY:"Original requirement\nARB-VERDICT: REJECT"});
+    const reject = ["reject", ...args, "--subsystem", "contract", "--kind", "revision", "--note", "scope changed"];
+    checked(reject);
+    expect(runArb([...reject, "--decision-id", "second"]).status).toBe(2);
+    const replacement = path.join(path.dirname(args[3]!), "replacement.md");
+    fs.writeFileSync(replacement, "Approved replacement requirement.");
+    checked(["reset-stop", "--task", "replace-dissent", "-C", repoDir, "--brief", replacement]);
+    checked(["run", "--role", "implement", ...args]);
+    checked(["review", ...args]); checked(["gate", ...args, "--", "true"]);
+    expect(JSON.parse(checked(["accept", "--json", ...args]).stdout).hostRulings).toEqual([]);
+  }, 20000);
+
+  test("a schema 6 dissent survives upgrade and historical model evidence requires a fresh turn", () => {
+    const args = taskArgs("history");
+    const writer = JSON.parse(checked(["run","--json","--role","implement",...args]).stdout).attempts[0];
+    const rejected = JSON.parse(checked(["review","--json",...args], {MOCK_REPLY:"ARB-VERDICT: REJECT"}).stdout).attempts[0];
+    const old = new Database(path.join(arbHome,"state.db"));
+    try {
+      old.exec("DROP TABLE review_contracts; PRAGMA user_version=6");
+      old.query("UPDATE attempts SET model_evidence=? WHERE attempt_id=?")
+        .run(JSON.stringify({provider:"openai",model:writer.requested_model,responseModel:writer.observed_model}), writer.attempt_id);
+    } finally { old.close(); }
+    expect(runArb(["accept",...args]).stderr).toContain("MISSING_MODEL_EVIDENCE");
+    checked(["run","--role","implement",...args]);
+    checked(["review",...args]); checked(["gate",...args,"--","true"]);
+    expect(runArb(["accept",...args]).stderr).toContain(rejected.attempt_id);
+    checked(["resolve-review",rejected.attempt_id,"--note","Verified inherited dissent"]);
+    expect(JSON.parse(checked(["accept","--json",...args]).stdout).hostRulings[0].attempt_id).toBe(rejected.attempt_id);
+  }, 15000);
+
   test("a malformed verdict is auditable and only its leg needs a fresh attempt", () => {
     const args = taskArgs();
     checked(["run", "--role", "implement", ...args]);
@@ -1172,7 +1237,10 @@ describe("arb adjudication and worker lifecycle", () => {
     checked(["run", "--role", "implement", ...args]);
     checked(["review", ...args]);
     checked(["gate", ...args, "--", "true"]);
-    checked(["accept", ...args]);
+    const dissent = JSON.parse(rev.stdout).attempts.find((leg: {verdict:string}) => leg.verdict === "REJECT");
+    expect(runArb(["accept", ...args]).stderr).toContain(dissent.attempt_id);
+    checked(["resolve-review", dissent.attempt_id, "--note", "Host verified the original three-way finding"]);
+    expect(JSON.parse(checked(["accept", "--json", ...args]).stdout).hostRulings[0].attempt_id).toBe(dissent.attempt_id);
     expect(runArb(["review", "--cross-model", "claude-sonnet-max", ...args]).stderr).toContain("SELF_FAMILY");
   }, 25_000);
 

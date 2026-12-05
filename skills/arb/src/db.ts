@@ -475,6 +475,10 @@ export class ArbDatabase {
       ALTER TABLE review_legs ADD COLUMN candidate_tree_hash TEXT;
       PRAGMA user_version=6;
     `);
+    if (version.user_version < 7) this.db.exec(`
+      CREATE TABLE IF NOT EXISTS review_contracts (review_round TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
+      PRAGMA user_version=7;
+    `);
   }
 
   rootWriter(project: string, task: string): AttemptRecord | null {
@@ -1450,6 +1454,9 @@ export class ArbDatabase {
       }
       const now = new Date().toISOString();
       const round = generateId("review");
+      const contract = this.currentContract(opts.projectSlug, opts.taskId)?.sha256 ??
+        this.rootWriter(opts.projectSlug, opts.taskId)?.brief_sha256 ?? "";
+      this.db.query("INSERT INTO review_contracts VALUES (?,?)").run(round, contract);
       for (const leg of opts.legs) {
         this.db.query(`INSERT INTO review_legs
           (review_round, project_slug, task_id, role, brief_path, brief_sha256, write_attempt_id, created_at, family, min_effort, candidate_tree_hash)
@@ -1588,13 +1595,9 @@ export class ArbDatabase {
         throw new ArbGuardError("REVIEW_NOT_ACCEPTED", `latest ${leg.role} ${leg.attempt_id} is ${leg.status}, verdict=${leg.verdict ?? "none"}`);
       }
     }
-    const dissent = this.db.query(`SELECT a.attempt_id FROM attempts a
-      JOIN review_legs r ON a.review_round=r.review_round AND a.role=r.role
-      LEFT JOIN review_resolutions d ON d.attempt_id=a.attempt_id
-      WHERE r.write_attempt_id=? AND a.project_slug=? AND a.task_id=?
-        AND a.end_tree_hash=? AND a.status='completed' AND a.verdict IN ('REJECT','ACCEPT-WITH-FIXES')
-        AND d.attempt_id IS NULL LIMIT 1`).get(writer.attempt_id, ...key, currentTree) as {attempt_id:string} | null;
-    if (dissent) throw new ArbGuardError("UNRESOLVED_REVIEW", `fix the candidate or record a host ruling for ${dissent.attempt_id}`);
+    const rulings = this.candidateDissent(writer);
+    const unresolved = rulings.find(row => row.note === null);
+    if (unresolved) throw new ArbGuardError("UNRESOLVED_REVIEW", `fix the candidate or record a host ruling for ${unresolved.attempt_id}`);
     const required = Math.max(task.required_reviews, opts.important || task.important ? 2 : 1);
     if (writers.has("other")) {
       throw new ArbGuardError("MISSING_CROSS_REVIEW", "an independently identified family must approve every writer's contribution");
@@ -1637,11 +1640,45 @@ export class ArbDatabase {
     if (pending) throw new ArbGuardError("MISSING_FRESH_GATE", "a host-required check has not passed for this candidate");
     this.db.query("UPDATE tasks SET status='accepted', important=MAX(important,?), updated_at=? WHERE project_slug=? AND task_id=?")
       .run(required > 1 ? 1 : 0, new Date().toISOString(), ...key);
-    const hostRulings = this.db.query(`SELECT d.attempt_id, d.note, d.resolved_at, a.requested_model, a.requested_effort
-      FROM review_resolutions d JOIN attempts a USING(attempt_id) JOIN review_legs r ON r.review_round=a.review_round AND r.role=a.role
-      WHERE r.write_attempt_id=? AND a.end_tree_hash=? ORDER BY d.resolved_at`).all(writer.attempt_id,currentTree);
-    return { treeHash: currentTree, coldReviewId: cold.attempt_id, crossReviewId, hostRulings,
+    return { treeHash: currentTree, coldReviewId: cold.attempt_id, crossReviewId, hostRulings: rulings,
       reviewIds: [...latest.values()].map(leg => leg.attempt_id), gateId: gate.gate_id };
+  }
+
+  private candidateDissent(writer: AttemptRecord) {
+    const rootContract = this.rootWriter(writer.project_slug, writer.task_id)?.brief_sha256 ?? "";
+    const contract = this.currentContract(writer.project_slug, writer.task_id)?.sha256 ?? rootContract;
+    // A host gate may transform its declared outputs without changing the candidate.
+    // Connect those verified input hashes, including through consecutive no-op writers.
+    // A writer's independent change to an ignored input establishes a new candidate.
+    return this.db.query(`WITH RECURSIVE writers AS (
+        SELECT a.attempt_id, s.end_inputs FROM attempts a LEFT JOIN writer_snapshots s USING(attempt_id)
+        WHERE a.project_slug=?1 AND a.task_id=?2 AND a.end_tree_hash=?3
+          AND a.permission_mode='workspace-write' AND a.status='completed'
+      ), gate_versions AS (
+        SELECT w.end_inputs AS baseline, i.end_inputs AS produced FROM writers w
+        JOIN gates g ON g.write_attempt_id=w.attempt_id JOIN gate_inputs i USING(gate_id)
+        WHERE g.start_tree_hash=?3 AND g.tree_hash=?3 AND i.end_inputs IS NOT NULL
+      ), edges(src,dst) AS (
+        SELECT baseline,produced FROM gate_versions UNION SELECT produced,baseline FROM gate_versions
+      ), equivalent(hash) AS (
+        SELECT end_inputs FROM writers WHERE attempt_id=?4
+        UNION SELECT e.dst FROM edges e JOIN equivalent v ON e.src=v.hash
+      )
+      SELECT a.attempt_id, d.note, d.resolved_at, a.requested_model, a.requested_effort
+      FROM attempts a JOIN review_legs r ON r.review_round=a.review_round AND r.role=a.role
+      JOIN writers w ON w.attempt_id=r.write_attempt_id
+      LEFT JOIN review_resolutions d ON d.attempt_id=a.attempt_id
+      LEFT JOIN review_contracts c ON c.review_round=r.review_round
+      WHERE a.project_slug=?1 AND a.task_id=?2 AND a.end_tree_hash=?3 AND a.status='completed'
+        AND a.verdict IN ('REJECT','ACCEPT-WITH-FIXES')
+        AND (w.attempt_id=?4 OR w.end_inputs IS NULL OR w.end_inputs IN (SELECT hash FROM equivalent))
+        AND COALESCE(c.sha256,(SELECT t.sha256 FROM task_contracts t
+          WHERE t.project_slug=?1 AND t.task_id=?2 AND t.recorded_at<=r.created_at
+          ORDER BY t.revision DESC LIMIT 1),?5)=?6
+      ORDER BY d.resolved_at,a.rowid`).all(writer.project_slug, writer.task_id, writer.end_tree_hash,
+        writer.attempt_id, rootContract, contract) as {
+          attempt_id: string; note: string | null; resolved_at: string | null; requested_model: string; requested_effort: string;
+        }[];
   }
 
   resolveReview(attemptId: string, note: string, taskId?: string, projectSlug?: string): void {
