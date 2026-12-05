@@ -2,10 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { parseAgyModelAndEffort } from "../config.ts";
+import { verifyModelMatch } from "../db.ts";
 import { createEngineSandbox } from "../sandbox.ts";
-import { parseFinalObject, resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
 
 function copyConversation(source: string, dest: string, id: string): boolean {
   if (!/^[\w-]{1,128}$/.test(id)) throw new Error("invalid agy conversation identity");
@@ -35,7 +38,6 @@ export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResu
   const sandbox = createEngineSandbox({ ...ctx, engine: "agy" });
 
   try {
-    const agyLogFile = path.join(sandbox.roTmpDir, "agy.log");
     const privateHome = path.join(sandbox.roTmpDir, "home");
     const privateState = path.join(privateHome, ".gemini", "antigravity-cli");
     const shared = path.resolve(process.env.ARB_AGY_SOURCE_STATE || path.join(os.homedir(), ".gemini/antigravity-cli"));
@@ -68,13 +70,13 @@ export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResu
       "--model",
       slug,
       "--output-format",
-      "json",
+      "stream-json",
       "--disable-slash-commands",
       "--dangerously-skip-permissions",
       "--add-dir",
       path.dirname(ctx.briefPath),
       "--log-file",
-      agyLogFile,
+      "/dev/fd/3",
     ];
 
     if (ctx.resumeSessionId) {
@@ -92,81 +94,71 @@ export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResu
       `[arb:agy] spawn ${wrapped.cmd[0]} (slug=${slug}, mode=${ctx.permissionMode})`,
     );
 
-    const stdoutChunks: string[] = [];
+    const reported = new Set<string>();
+    const labels = new Set<string>();
+    let flagFailed = false;
+    let malformed = false;
+    let result: Record<string, unknown> | undefined;
     const stderrChunks: string[] = [];
-
-    const exitCode = await new Promise<number>((resolve, reject) => {
-      const child = spawn(wrapped.cmd[0]!, wrapped.cmd.slice(1), {
-        cwd: ctx.worktree,
-        env: wrapped.env as NodeJS.ProcessEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-      if (child.pid) ctx.onSpawn?.(child.pid);
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdoutChunks.push(chunk.toString("utf8"));
-      });
-
-      child.stderr.on("data", (chunk: Buffer) => {
-        const txt = chunk.toString("utf8");
-        stderrChunks.push(txt);
-        for (const ln of txt.split(/\r?\n/)) {
-          if (ln.trim()) appendResultLine(ctx.resultPath, `[agy:stderr] ${ln}`);
-        }
-      });
-
+    const child = spawn(wrapped.cmd[0]!, wrapped.cmd.slice(1), {
+      cwd: ctx.worktree,
+      env: wrapped.env as NodeJS.ProcessEnv,
+      stdio: ["ignore", "pipe", "pipe", "pipe"],
+    });
+    if (child.pid) ctx.onSpawn?.(child.pid);
+    const closed = new Promise<number>((resolve, reject) => {
       child.on("error", reject);
       child.on("close", (code) => resolve(code ?? 1));
     });
-
-    const stdoutText = stdoutChunks.join("").trim();
-    let engineSessionId: string | null = ctx.resumeSessionId ?? null;
-    let observedModel: string | null = null;
-    let replyText = "";
-    let errorMessage: string | null = null;
-    let finalExit = exitCode;
-
-    // Inspect agy internal log for model resolution truth & silent fallback detection
-    if (fs.existsSync(agyLogFile)) {
-      const logContent = fs.readFileSync(agyLogFile, "utf8");
-      const failFlagMatch = logContent.match(/Failed to resolve model flag[^\n]*/);
-      if (failFlagMatch && !logContent.includes("Propagating selected model override")) {
-        finalExit = finalExit || 4;
-        errorMessage = `agy model flag error: ${failFlagMatch[0]}`;
+    child.stderr!.on("data", (chunk: Buffer) => {
+      const txt = chunk.toString("utf8");
+      stderrChunks.push(txt);
+      for (const ln of txt.split(/\r?\n/)) {
+        if (ln.trim()) appendResultLine(ctx.resultPath, `[agy:stderr] ${ln}`);
       }
-      const labelMatches = [
-        ...logContent.matchAll(/Propagating selected model override to backend:\s*label="([^"]+)"/g),
-      ];
-      if (labelMatches.length > 0) {
-        observedModel = labelMatches[labelMatches.length - 1]![1] ?? null;
-      }
-    }
-
-    if (stdoutText) {
-        try {
-          const parsed = parseFinalObject(stdoutText, item => typeof item.status === "string" && ("response" in item || "error" in item || "conversation_id" in item));
-          if (typeof parsed.conversation_id === "string" && parsed.conversation_id) {
-            engineSessionId = parsed.conversation_id;
-          }
-          if (typeof parsed.model === "string" && parsed.model) {
-            observedModel = parsed.model;
-          }
-          if (typeof parsed.response === "string") {
-            replyText = parsed.response.trim();
-          }
-          if (parsed.status !== "SUCCESS" || (typeof parsed.error === "string" && parsed.error)) {
-            finalExit = finalExit || 1;
-            errorMessage = String(parsed.error || "agy returned no successful final status");
-          }
-          if (engineSessionId) {
-            ctx.onSession?.(engineSessionId, observedModel);
-          }
-        } catch {
-          finalExit ||= 1;
-          errorMessage = "invalid agy final JSON";
+    });
+    const events = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+    events.on("line", line => {
+      if (!line.trim()) return;
+      try {
+        const event = JSON.parse(line);
+        if (result) { malformed = true; return; }
+        if (event.event === "init" && typeof event.init?.model === "string" && event.init.model) {
+          reported.add(event.init.model);
+        } else if (event.event === "result") {
+          if (!event.result || typeof event.result.status !== "string") { malformed = true; return; }
+          result = event.result;
+          if (typeof event.result.model === "string" && event.result.model) reported.add(event.result.model);
         }
+      } catch { malformed = true; }
+    });
+    // Diagnostics can disqualify a turn. Only a structured CLI event can supply
+    // the positive identity; tool output and scratch files never do so.
+    const diagnostics = createInterface({ input: child.stdio[3] as Readable, crlfDelay: Infinity });
+    diagnostics.on("line", line => {
+      if (/Failed to resolve model flag/.test(line)) flagFailed = true;
+      const match = /Propagating selected model override to backend:\s*label="([^"]+)"/.exec(line);
+      if (match) labels.add(match[1]!);
+    });
+    let finalExit = await closed;
+    const mismatch = [...reported, ...labels].find(model => !verifyModelMatch("agy", ctx.model, ctx.effort, model).ok);
+    const observedModel = mismatch ?? reported.values().next().value ?? null;
+    const engineSessionId = typeof result?.conversation_id === "string" && result.conversation_id
+      ? result.conversation_id : ctx.resumeSessionId ?? null;
+    const replyText = typeof result?.response === "string" ? result.response.trim() : "";
+    let errorMessage: string | null = null;
+    if (malformed || !result) {
+      finalExit ||= 1;
+      errorMessage = "invalid agy final JSON";
+    } else if (result.status !== "SUCCESS" || result.error) {
+      finalExit ||= 1;
+      errorMessage = String(result.error || "agy returned no successful final status");
+    } else if (flagFailed || mismatch || !reported.size) {
+      finalExit ||= 4;
+      errorMessage = "MODEL_MISMATCH: " + (flagFailed ? "agy failed to resolve the model flag"
+        : mismatch ? `agy reported ${mismatch} for ${slug}` : "agy supplied no model in its response stream");
     }
-
+    if (engineSessionId) ctx.onSession?.(engineSessionId, observedModel);
     if (engineSessionId) copyConversation(privateState, path.join(archives, ctx.attemptId), engineSessionId);
     if (finalExit !== 0 && !errorMessage) {
       errorMessage = stderrChunks.join("").trim().slice(-600) || `agy exited with code ${finalExit}`;
@@ -182,6 +174,11 @@ export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResu
       replyText,
       engineSessionId,
       observedModel,
+      modelEvidence: {
+        provider: "agy-cli", model: slug, responseModel: observedModel,
+        reportedModels: [...reported], resolutionLabels: [...labels],
+        turnCompleted: !malformed && result?.status === "SUCCESS" && !result.error,
+      },
       errorMessage,
     };
   } finally {

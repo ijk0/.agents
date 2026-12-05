@@ -31,7 +31,15 @@ export interface EngineRunResult {
   replyText: string;
   engineSessionId?: string | null;
   observedModel?: string | null;
-  modelEvidence?: { provider: string; model: string; responseModel: string | null; endpointOrigin?: string };
+  modelEvidence?: {
+    provider: string;
+    model: string;
+    responseModel: string | null;
+    endpointOrigin?: string;
+    reportedModels?: string[];
+    resolutionLabels?: string[];
+    turnCompleted?: boolean;
+  };
   errorMessage?: string | null;
 }
 

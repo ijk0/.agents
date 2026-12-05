@@ -9,6 +9,9 @@
 (allow file-write*
   (subpath (param "SCRATCH"))
   (literal "/dev/null"))
+;; The agy logger opens its inherited diagnostic pipe by descriptor.
+(if (string=? (param "ENGINE") "agy")
+  (allow file-write* (literal "/dev/fd/3")))
 ;; Claude records only this attempt's session under this worktree's project dir.
 ;; Unsandboxed sessions source shell snapshots and load project memory and
 ;; transcripts from the same directory.

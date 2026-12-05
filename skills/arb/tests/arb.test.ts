@@ -111,6 +111,8 @@ if (!candidateDir || fs.realpathSync(process.cwd()) === fs.realpathSync(candidat
 // Emulate a shell tool invocation with the explicit candidate workdir.
 process.chdir(candidateDir);
 if (mode === "dirty_cancel") {
+  console.log(JSON.stringify({type:"thread.started",thread_id:"partial-" + process.pid}));
+  console.log(JSON.stringify({type:"turn_context",payload:{model:requestedModel}}));
   fs.writeFileSync("app.txt", "partial-write");
   await Bun.sleep(60_000);
 }
@@ -131,7 +133,7 @@ if (mode === "orphan_fixture") {
 if (mode === "sleep") {
   await Bun.sleep(600);
 }
-if (mode === "write_file" || mode === "write_missing_model") {
+if (mode === "write_file" || mode === "write_missing_model" || mode === "write_truncated") {
   fs.writeFileSync("app.txt", "v2-implemented\\n", "utf8");
 }
 if (mode === "ignored_missing_model") fs.writeFileSync("build/cache.bin", "old writer data");
@@ -142,6 +144,8 @@ const dir = path.join(process.env.CODEX_HOME, "sessions", "2026", "11", "27");
 fs.mkdirSync(dir, { recursive: true });
 const log = path.join(dir, "rollout-mock-" + sessionId + ".jsonl");
 if (!fs.existsSync(log)) fs.writeFileSync(log, JSON.stringify({type: "session_meta", payload: {padding:"x".repeat(30000)}}) + "\\n");
+if (process.env.MOCK_CODEX_STREAM_MODEL) console.log(JSON.stringify({type:"turn.started",model:process.env.MOCK_CODEX_STREAM_MODEL}));
+if (process.env.MOCK_CODEX_PRIOR_MODEL) fs.appendFileSync(log, JSON.stringify({type:"turn_context",timestamp:new Date().toISOString(),payload:{model:process.env.MOCK_CODEX_PRIOR_MODEL}}) + "\\n");
 if (!mode.endsWith("missing_model")) fs.appendFileSync(log, JSON.stringify({type: "turn_context", timestamp: new Date().toISOString(), payload: {model: reportedModel}}) + "\\n");
 if (args[1] === "resume" && (!args.includes('default_permissions="arb-worker"') ||
     !args.some(a => a.includes(JSON.stringify(candidateDir) + '="' + (process.env.EXPECT_SANDBOX === "read-only" ? "read" : "write") + '"')))) process.exit(9);
@@ -150,7 +154,7 @@ if (args[1] === "resume" && (!args.includes('default_permissions="arb-worker"') 
 const reply = mode === "empty"
   ? ""
   : (process.env.MOCK_REPLY || "ARB-VERDICT: ACCEPT\\nNo findings.");
-if (mode === "turn_failed" || mode === "truncated") {
+if (mode === "turn_failed" || mode === "truncated" || mode === "write_truncated") {
   console.log(JSON.stringify({type:"item.completed",item:{id:"item_0",type:"agent_message",text:"Checking the fixture."}}));
   if (mode === "turn_failed") console.log(JSON.stringify({type:"turn.failed",error:{message:"fixture disconnected"}}));
   process.exit(0);
@@ -272,10 +276,13 @@ const logFile = logIdx >= 0 ? args[logIdx + 1] : "";
 const mode = process.env.MOCK_AGY_BEHAVIOR || "ok";
 ${writerProbe}
 
-if (logFile) {
-  const label = process.env.MOCK_AGY_LABEL || slug;
-  fs.writeFileSync(logFile, \`I1126 10:00:00 1 model_config_manager.go:340] Propagating selected model override to backend: label="\${label}"\\n\`, "utf8");
-}
+if (args[args.indexOf("--output-format") + 1] !== "stream-json") throw new Error("expected stream-json");
+const labels = [process.env.MOCK_AGY_PRIOR_LABEL, process.env.MOCK_AGY_LABEL || slug].filter(Boolean);
+const logs = labels.map(label => 'I1126 10:00:00 1 model_config_manager.go:340] Propagating selected model override to backend: label="' + label + '"');
+if (process.env.MOCK_AGY_FLAG_ERROR) logs.unshift("Failed to resolve model flag");
+fs.appendFileSync(logFile, logs.join("\\n") + "\\n");
+console.log(JSON.stringify({event:"init",conversation_id:"agy-conv-999",
+  init:{model:mode === "missing_model" ? undefined : process.env.MOCK_AGY_INIT_MODEL || slug}}));
 if (mode === "broken_json") { console.log('{"status":"SUCCESS","response":'); process.exit(0); }
 if (mode === "session_record") {
   if (!process.env.HOME.startsWith(process.env.ARB_RO_TMPDIR + "/")) process.exit(10);
@@ -314,13 +321,14 @@ if (process.env.CHECK_AGY_PROMPT) {
   try { fs.readFileSync(process.env.CHECK_AGY_PROMPT); process.exit(9); } catch (error) { if (error.code !== "EPERM") throw error; }
 }
 const reply = mode === "empty" ? "" : (process.env.MOCK_AGY_REPLY || process.env.MOCK_REPLY || "ARB-VERDICT: ACCEPT\\nNo findings.");
-console.log(JSON.stringify({
+console.log(JSON.stringify({event:"result",result:{
   conversation_id: "agy-conv-999",
   status: "SUCCESS",
+  model: process.env.MOCK_AGY_RESULT_MODEL,
   response: reply,
   duration_seconds: 0.1,
   num_turns: 1
-}));
+}}));
 `,
   );
 
@@ -776,6 +784,34 @@ describe("arb adjudication and worker lifecycle", () => {
     expect(broken.stderr).toContain("invalid agy final JSON");
   });
 
+  test("agy requires stream identity and retains every resolution conflict", () => {
+    const args = ["run", "--role", "audit", "--json", ...taskArgs("agy-identity")];
+    const good = JSON.parse(checked(args).stdout).attempts[0];
+    expect(JSON.parse(good.model_evidence)).toMatchObject({provider:"agy-cli",responseModel:"gemini-4-carbon-high"});
+    const other = "gemini-4-neon-xhigh";
+    for (const env of [
+      {MOCK_AGY_PRIOR_LABEL:other}, {MOCK_AGY_INIT_MODEL:other}, {MOCK_AGY_RESULT_MODEL:other},
+      {MOCK_AGY_LABEL:other}, {MOCK_AGY_FLAG_ERROR:"1"}, {MOCK_AGY_BEHAVIOR:"missing_model"},
+    ] as Record<string,string>[]) {
+      const run = runArb(args, env);
+      expect(run.status, run.stderr || run.stdout).toBe(4);
+      expect(JSON.parse(run.stdout).attempts[0].error_message).toContain("MODEL_MISMATCH");
+    }
+  }, 20000);
+
+  test("Codex checks every current rollout declaration together with stream evidence", () => {
+    const args = ["run", "--role", "explore", "--json", ...taskArgs("codex-identity")];
+    const other = "gpt-6.2-sol";
+    for (const env of [
+      {MOCK_CODEX_PRIOR_MODEL:other}, {MOCK_CODEX_STREAM_MODEL:"gpt-6.2-astra", MOCK_OBSERVED_MODEL:other},
+      {MOCK_CODEX_STREAM_MODEL:other},
+    ] as Record<string,string>[]) {
+      const run = runArb(args, env);
+      expect(run.status, run.stderr || run.stdout).toBe(4);
+      expect(JSON.parse(run.stdout).attempts[0].observed_model).toBe(other);
+    }
+  }, 12000);
+
   test("review reads the writer's frozen requirements, original reply and starting revision", () => {
     const args = taskArgs();
     const brief = args[3]!;
@@ -938,6 +974,52 @@ describe("arb adjudication and worker lifecycle", () => {
       else expect(review.stderr).toContain("UNKNOWN_WRITER_FAMILY");
     }
   },15000);
+
+  test("a failed agy writer with a conflicting resolution label cannot establish the family of surviving edits", () => {
+    const args = taskArgs("agy-failed-writer");
+    const run = runArb(["run", "--role", "implement_fast", "--json", ...args], {
+      PROBE_WRITER:"1", EXPECT_PROTECTED:"[]", MOCK_AGY_PRIOR_LABEL:"gemini-4-carbon-high",
+    });
+    expect(run.status,run.stderr).toBe(4);
+    const row = JSON.parse(run.stdout).attempts[0];
+    expect(JSON.parse(row.model_evidence).reportedModels).toEqual(["gemini-4-neon-xhigh"]);
+    expect(JSON.parse(row.model_evidence).resolutionLabels).toContain("gemini-4-carbon-high");
+    checked(["run", "--role", "debug_fix", ...args]);
+    const review = ["review", "--no-launch", ...args];
+    expect(runArb(review).stderr).toContain("UNKNOWN_WRITER_FAMILY");
+    fs.unlinkSync(path.join(repoDir, "writer-output.txt"));
+    checked(["run", "--role", "debug_fix", ...args]); checked(review);
+  }, 15000);
+
+  test("a completed agy receipt is rechecked against its persisted resolution labels", () => {
+    const args = taskArgs("persisted-agy-labels");
+    const writer = JSON.parse(checked(["run", "--role", "implement_fast", "--json", ...args]).stdout).attempts[0];
+    const evidence = JSON.parse(writer.model_evidence);
+    const db = new ArbDatabase(arbHome);
+    const review = ["review", "--no-launch", ...args];
+    try {
+      const update = db.db.query("UPDATE attempts SET model_evidence=? WHERE attempt_id=?");
+      for (const labels of [[...evidence.resolutionLabels, "gemini-4-carbon-high"], "invalid"]) {
+        update.run(JSON.stringify({...evidence, resolutionLabels:labels}), writer.attempt_id);
+        expect(runArb(review).stderr).toContain("MISSING_MODEL_EVIDENCE");
+      }
+      update.run(writer.model_evidence, writer.attempt_id);
+      checked(review);
+    } finally { db.close(); }
+  }, 10000);
+
+  test("a truncated Codex turn with an observed rollout model cannot identify surviving edits", () => {
+    const args = taskArgs("truncated-writer");
+    const run = runArb(["run", "--role", "implement", "--json", ...args], {MOCK_CODEX_BEHAVIOR:"write_truncated"});
+    expect(run.status).toBe(1);
+    const row = JSON.parse(run.stdout).attempts[0];
+    expect(row.observed_model).toBe("gpt-6.2-sol");
+    expect(JSON.parse(row.model_evidence)).toMatchObject({reportedModels:["gpt-6.2-sol"], turnCompleted:false});
+    checked(["run", "--role", "debug_fix", ...args]);
+    const blocked = runArb(["review", "--no-launch", ...args]);
+    expect(blocked.stderr).toContain("UNKNOWN_WRITER_FAMILY");
+    expect(blocked.stderr).toContain(row.attempt_id);
+  }, 10000);
 
   test("a Codex writer starts with an ignored embedded repository whose index is incomplete", () => {
     const nested = path.join(repoDir, "build", "fixture");
@@ -1147,15 +1229,19 @@ describe("arb adjudication and worker lifecycle", () => {
       const args = taskArgs("rollback-" + revert);
       const child = checked(["run", "--role", "implement", "--detach", "--json", ...args], { MOCK_CODEX_BEHAVIOR: "dirty_cancel" });
       const id = JSON.parse(child.stdout).attempt_id;
+      const ledger = new ArbDatabase(arbHome);
       try {
         const deadline = Date.now() + 10000;
-        while (fs.readFileSync(path.join(repoDir, "app.txt"), "utf8") !== "partial-write" && Date.now() < deadline) await Bun.sleep(20);
+        while ((!ledger.getAttempt(id)?.observed_model || fs.readFileSync(path.join(repoDir, "app.txt"), "utf8") !== "partial-write")
+               && Date.now() < deadline) await Bun.sleep(20);
+        expect(ledger.getAttempt(id)?.observed_model).toBe("gpt-6.2-sol");
         expect(fs.readFileSync(path.join(repoDir, "app.txt"), "utf8")).toBe("partial-write");
         checked(["cancel", id]);
-      } finally { runArb(["cancel", id]); }
+        expect(ledger.getAttempt(id)?.model_evidence).toBeNull();
+      } finally { ledger.close(); runArb(["cancel", id]); }
       if (revert) fs.writeFileSync(path.join(repoDir, "app.txt"), "baseline");
-      checked(["run", "--role", "implement", ...args]);
-      const review = ["review", "--important", "--impl-family", "gpt", ...args];
+      checked(["run", "--role", "debug_fix", ...args]);
+      const review = ["review", "--important", ...args];
       if (revert) {
         checked(review);
         checked(["gate", ...args, "--", "true"]);

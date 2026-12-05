@@ -126,6 +126,7 @@ export function createEngineSandbox(opts: {
         "-D",
         `SCRATCH=${roTmpDir}`,
         "-D", `MODE=${opts.permissionMode}`,
+        "-D", `ENGINE=${opts.engine}`,
         "-D", `PROTECTED_RE=${protectedRe}`,
         "-D", `PROJECT_CONFIG_RE=${projectConfig}`,
         "-D", `PRIVATE_RE=${credentials}`,

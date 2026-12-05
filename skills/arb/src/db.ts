@@ -218,6 +218,25 @@ export function generateId(prefix: string): string {
   return `${prefix}-${ts}-${rand}`;
 }
 
+// Schema 6 stored only the last Codex model and no agy evidence. Those
+// historical rows remain readable but cannot establish a new approval.
+function hasTurnIdentity(row: AttemptRecord): boolean {
+  if (row.engine !== "agy" && row.engine !== "codex") return true;
+  if (!row.model_evidence || row.error_message?.startsWith("MODEL_MISMATCH:")) return false;
+  let evidence: EngineRunResult["modelEvidence"];
+  try { evidence = JSON.parse(row.model_evidence); }
+  catch { return false; }
+  if (!Array.isArray(evidence?.reportedModels) || !evidence.reportedModels.length) return false;
+  // Old successful receipts predate the explicit terminal marker. A failed
+  // receipt can identify surviving edits only if its engine finished the turn.
+  if ((evidence.turnCompleted ?? (row.status === "completed")) !== true) return false;
+  const matches = (model: unknown) => typeof model === "string" &&
+    verifyModelMatch(row.engine, row.requested_model, row.requested_effort, model).ok;
+  const labels = evidence.resolutionLabels;
+  return evidence.reportedModels.every(matches) && (row.engine !== "agy" || labels === undefined ||
+    (Array.isArray(labels) && labels.every(matches)));
+}
+
 function effortMeets(actual: string, minimum: string | null): boolean {
   const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
   const floor = minimum ? levels.indexOf(minimum) : -1;
@@ -1380,6 +1399,9 @@ export class ArbDatabase {
     const task = this.getTask(projectSlug, taskId);
     const latest = task?.latest_write_attempt_id ? this.getAttempt(task.latest_write_attempt_id) : null;
     if (!latest) return new Set();
+    if (!hasTurnIdentity(latest)) {
+      throw new ArbGuardError("MISSING_MODEL_EVIDENCE", `dispatch a fresh writer for ${latest.attempt_id} to verify the turn's model`);
+    }
     const candidate = tree ?? captureTree(latest.worktree);
     const root = this.rootWriter(projectSlug, taskId);
     const revision = this.currentContract(projectSlug,taskId)?.base || root?.base_rev || latest.base_rev;
@@ -1387,7 +1409,10 @@ export class ArbDatabase {
     const rows = this.db.query(`SELECT a.*, s.changes, s.start_inputs, s.end_inputs FROM attempts a
       LEFT JOIN writer_snapshots s USING(attempt_id) WHERE a.permission_mode='workspace-write' AND
       (a.worktree=?1 OR substr(a.worktree,1,length(?1)+1)=?1||'/' OR substr(?1,1,length(a.worktree)+1)=a.worktree||'/')
-      ORDER BY a.rowid`).all(latest.worktree) as WriterHistory[];
+      ORDER BY a.rowid`).all(latest.worktree) as (WriterHistory & AttemptRecord)[];
+    for (const row of rows) {
+      if (!hasTurnIdentity(row)) row.observed_model = null;
+    }
     const inputs = ignored ?? (candidate.git ? ignoredInputs(latest.worktree,candidate.submodules) : {});
     const { families, unknown } = contributingFamilies(rows, latest, base, this.provenanceFiles(candidate, inputs, latest.worktree));
     if (unknown.size) {
@@ -1555,6 +1580,7 @@ export class ArbDatabase {
         throw new ArbGuardError("REVIEW_BRIEF_MISMATCH", `latest ${leg.role} ${leg.attempt_id} does not match the registered arb review brief`);
       }
       if (reg.family !== leg.model_family || reg.family !== classifyModelFamily(leg.observed_model ?? "") ||
+          !hasTurnIdentity(leg) ||
           !effortMeets(leg.requested_effort, reg.min_effort) ||
           leg.live_read || leg.status !== "completed" || leg.permission_mode !== "read-only" || leg.verdict !== "ACCEPT" ||
           leg.start_tree_hash !== currentTree || leg.end_tree_hash !== currentTree ||

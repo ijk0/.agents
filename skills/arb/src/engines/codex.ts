@@ -6,6 +6,7 @@ import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { endpointOrigin, resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
 import { codexRuntime } from "./codex-runtime.ts";
 import { workerEnvironment } from "../sandbox.ts";
+import { verifyModelMatch } from "../db.ts";
 
 function findCodexRollout(sessionId: string, codexHome: string): string | null {
   const sessionsRoot = path.join(codexHome, "sessions");
@@ -37,8 +38,8 @@ function findCodexRollout(sessionId: string, codexHome: string): string | null {
 }
 
 // A resumed session contains older turns as well. Inspect only bytes appended by
-// this invocation, and use the latest turn_context (never an embedded message).
-export async function readCodexTurnModel(file: string, offset = 0, sinceMs = 0): Promise<string | null> {
+// this invocation. Embedded messages are not model declarations.
+export async function readCodexTurnModel(file: string, offset = 0, sinceMs = 0, observe?: (model: string) => void): Promise<string | null> {
   const stream = fs.createReadStream(file, { start: offset, encoding: "utf8" });
   let model: string | null = null;
   try {
@@ -47,7 +48,10 @@ export async function readCodexTurnModel(file: string, offset = 0, sinceMs = 0):
       try {
         const event = JSON.parse(line);
         if (event.type === "turn_context" && (!sinceMs || Date.parse(event.timestamp) >= sinceMs)) {
-          model = typeof event.payload?.model === "string" ? event.payload.model : null;
+          if (typeof event.payload?.model === "string" && event.payload.model) {
+            model = event.payload.model;
+            observe?.(event.payload.model);
+          }
         }
       } catch { /* a partially flushed record is not evidence */ }
     }
@@ -139,6 +143,13 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
 
   let engineSessionId: string | null = ctx.resumeSessionId ?? null;
   let observedModel: string | null = null;
+  const reportedModels = new Set<string>();
+  const observeModel = (model: string) => {
+    reportedModels.add(model);
+    if (!observedModel || verifyModelMatch("codex", ctx.model, ctx.effort, observedModel).ok) {
+      observedModel = model;
+    }
+  };
   let lastStreamReply = "";
   let turnCompleted = false;
   let turnFailure: string | null = null;
@@ -169,7 +180,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
         ctx.onSession?.(engineSessionId, observedModel);
       }
       if (typeof ev.model === "string" && ev.model) {
-        observedModel = ev.model;
+        observeModel(ev.model);
       }
 
       const payload =
@@ -182,7 +193,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
           ctx.onSession?.(engineSessionId, observedModel);
         }
         if (typeof payload.model === "string" && payload.model) {
-          observedModel = payload.model;
+          observeModel(payload.model);
           if (engineSessionId) ctx.onSession?.(engineSessionId, observedModel);
         }
       }
@@ -272,9 +283,9 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     replyText = lastStreamReply.trim();
   }
 
-  if (!observedModel && engineSessionId) {
+  if (engineSessionId) {
     const file = findCodexRollout(engineSessionId,runtime.home);
-    if (file) observedModel = await readCodexTurnModel(file, file === previousRollout ? previousBytes : 0, startedAt);
+    if (file) await readCodexTurnModel(file, file === previousRollout ? previousBytes : 0, startedAt, observeModel);
   }
 
   const errorMessage = turnFailure || (
@@ -287,7 +298,8 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     replyText,
     engineSessionId,
     observedModel,
-    modelEvidence: {provider:runtime.provider, model:ctx.model, responseModel:observedModel, endpointOrigin:endpointOrigin(runtime.endpoint)},
+    modelEvidence: {provider:runtime.provider, model:ctx.model, responseModel:observedModel,
+      reportedModels:[...reportedModels], turnCompleted:turnCompleted && !turnFailure, endpointOrigin:endpointOrigin(runtime.endpoint)},
     errorMessage,
   };
 }
