@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { buildReviewBrief, hashFileSha256, parseReviewVerdict } from "../src/brief.ts";
 import { ArbDatabase } from "../src/db.ts";
+import { recordAgySessionMetadata } from "../src/quota.ts";
 import { claudeProjectSlug, createEngineSandbox } from "../src/sandbox.ts";
 import { computeTreeHash, computeProjectSlug, resolveWorktree } from "../src/tree.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -464,6 +465,61 @@ describe("arb adjudication and worker lifecycle", () => {
     expect(runArb(["accept", ...args]).stderr).toContain("MISSING_FRESH_GATE");
   }, 12000);
 
+  test("quota hooks repair a malformed session index and still warn when the index is unwritable", () => {
+    fs.mkdirSync(arbHome, {recursive:true});
+    const index = path.join(arbHome, "agy-sessions.json");
+    const payload = {conversationId:"repair", workspacePaths:[repoDir], modelName:"gemini-4-carbon-high"};
+    const quota = JSON.stringify({status:"SUCCESS", command:{name:"usage", data:{groups:[{name:"Gemini Models",buckets:[{
+      id:"gemini-5h", window:"5h", remaining_fraction:0.03, reset_time:new Date(Date.now()+1800000).toISOString(),
+    }]}]}}});
+    const hook = (name: string) => spawnSync(process.execPath, [ARB_BIN, "hook", name], {
+      input:JSON.stringify(payload), encoding:"utf8", env:{...process.env, ARB_HOME:arbHome, ARB_MOCK_QUOTA_JSON:quota},
+    });
+    for (const [i, raw] of ["", "{", "null", "[]", "true", "42", '"bad"'].entries()) {
+      fs.writeFileSync(index, raw);
+      const name = i % 2 ? "stop" : "pre-invocation";
+      const run = hook(name);
+      expect(run.status,run.stderr).toBe(0);
+      if (name === "pre-invocation") expect(JSON.parse(run.stdout).injectSteps[0].ephemeralMessage).toContain("schedule");
+      const repaired = JSON.parse(fs.readFileSync(index, "utf8"));
+      expect(repaired.__latest__.conversationId).toBe("repair");
+      expect(repaired[fs.realpathSync(repoDir)].conversationId).toBe("repair");
+    }
+    fs.mkdirSync(index + ".tmp");
+    const blocked = hook("pre-invocation");
+    expect(blocked.status,blocked.stderr).toBe(0);
+    expect(JSON.parse(blocked.stdout).injectSteps[0].ephemeralMessage).toContain("schedule");
+  });
+
+  test("concurrent session hooks preserve each workspace and its handoff", async () => {
+    const workspaces = Array.from({length: 6}, (_, i) => path.join(tempRoot, "workspace-" + i));
+    const index = path.join(arbHome, "agy-sessions.json");
+    const transcript = path.join(tempRoot, "transcript.jsonl");
+    fs.writeFileSync(transcript, "{}\n");
+    recordAgySessionMetadata({ conversationId:"prior", workspacePaths:[repoDir], transcriptPath:transcript }, arbHome);
+    const module = JSON.stringify(path.join(SKILL_DIR, "src", "quota.ts"));
+    const children = workspaces.map((ws, i) => {
+      fs.mkdirSync(ws);
+      const code = `import {recordAgySessionMetadata} from ${module};
+        console.log("ready"); await Bun.stdin.text();
+        recordAgySessionMetadata(JSON.parse(process.argv[1]),process.argv[2]);`;
+      return Bun.spawn([process.execPath, "-e", code, JSON.stringify({conversationId:"session-" + i,
+        workspacePaths:[ws], transcriptPath:transcript}), arbHome], { stdin:"pipe", stdout:"pipe", stderr:"pipe" });
+    });
+    await Promise.all(children.map(async child => {
+      const reader = child.stdout.getReader();
+      try { expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready"); }
+      finally { reader.releaseLock(); }
+    }));
+    for (const child of children) child.stdin.end();
+    for (const child of children) expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
+    const entries = JSON.parse(fs.readFileSync(index, "utf8"));
+    expect(entries[fs.realpathSync(repoDir)].conversationId).toBe("prior");
+    for (const [i,ws] of workspaces.entries()) {
+      const handoff = checked(["handoff", "codex-astra", "--json", "-C", ws]);
+      expect(JSON.parse(handoff.stdout).conversationId).toBe("session-" + i);
+    }
+  }, 12000);
 
   for (const declared of [true, false]) test("required gates converge and bind consumer inputs, declared downstream=" + declared, () => {
     const args = taskArgs("pipeline");
@@ -2179,7 +2235,8 @@ describe("arb pure-CLI control plane & 4 hard fault probes", () => {
     expect(preOut.injectSteps[0].ephemeralMessage).toContain("schedule");
     expect(preOut.injectSteps[0].ephemeralMessage).toContain("DurationSeconds=");
 
-    // 2. Mode A Stop hook: starts at 0% on ERROR, waits in-place, sees replenished quota, and emits {"decision":"continue"}
+    // An unavailable handoff index must not interrupt the 0% wait and recovery.
+    fs.mkdirSync(path.join(arbHome, "agy-sessions.json.tmp"));
     const quotaFile = path.join(tempRoot, "live-quota.json");
     fs.writeFileSync(quotaFile, makeQuotaJson(0), "utf8");
 
@@ -2216,6 +2273,7 @@ describe("arb pure-CLI control plane & 4 hard fault probes", () => {
     const stopDecision = JSON.parse(stopContinueStdout);
     expect(stopDecision.decision).toBe("continue");
     expect(stopDecision.reason).toContain("ARB QUOTA RECOVERY");
+    fs.rmdirSync(path.join(arbHome, "agy-sessions.json.tmp"));
 
     // A valid /usage response can contain only the weekly bucket.
     fs.writeFileSync(quotaFile, makeQuotaJson(0));

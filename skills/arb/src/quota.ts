@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { Database } from "bun:sqlite";
 import { ensureArbDirs, getArbHome } from "./config.ts";
 import { resolveWorktree } from "./tree.ts";
 import { resolveExecutable } from "./engines/types.ts";
@@ -180,16 +181,6 @@ export function recordAgySessionMetadata(
   if (!convId) return;
   ensureArbDirs(arbHome);
 
-  const indexPath = getAgySessionsIndexPath(arbHome);
-  let store: Record<string, AgySessionRef> = {};
-  if (fs.existsSync(indexPath)) {
-    try {
-      store = JSON.parse(fs.readFileSync(indexPath, "utf8")) as Record<string, AgySessionRef>;
-    } catch {
-      store = {};
-    }
-  }
-
   const wsList = Array.isArray(payload.workspacePaths)
     ? (payload.workspacePaths.filter((x) => typeof x === "string") as string[])
     : [];
@@ -197,24 +188,48 @@ export function recordAgySessionMetadata(
     typeof payload.transcriptPath === "string" ? payload.transcriptPath : "";
   const modelName = typeof payload.modelName === "string" ? payload.modelName : "auto";
 
-  const entry: AgySessionRef = {
-    conversationId: convId,
-    workspacePaths: wsList,
-    transcriptPath,
-    modelName,
-    updatedAt: new Date().toISOString(),
-  };
-
-  store.__latest__ = entry;
-  for (const ws of wsList) {
+  const keys = wsList.map(ws => {
     try {
-      store[resolveWorktree(ws)] = entry;
+      return resolveWorktree(ws);
     } catch {
-      store[path.resolve(ws)] = entry;
+      return path.resolve(ws);
     }
+  });
+  const indexPath = getAgySessionsIndexPath(arbHome);
+  // Keep the existing JSON format for handoff and hook consumers. SQLite's
+  // process lock is released by the OS even if a hook dies mid-update.
+  const lock = new Database(indexPath + ".lock", { create: true });
+  try {
+    lock.exec("PRAGMA busy_timeout=5000");
+    lock.transaction(() => {
+      let store: Record<string, AgySessionRef> = {};
+      try {
+        const parsed = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) store = parsed;
+      } catch (err) {
+        // Rebuild missing or malformed indexes. A read I/O failure must not overwrite history.
+        if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+      const entry: AgySessionRef = {
+        conversationId: convId, workspacePaths: wsList, transcriptPath, modelName, updatedAt: new Date().toISOString(),
+      };
+      for (const key of ["__latest__", ...keys]) store[key] = entry;
+      const tmp = indexPath + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", { mode: 0o600 });
+      fs.renameSync(tmp, indexPath);
+    }).immediate();
+  } finally {
+    lock.close();
   }
+}
 
-  fs.writeFileSync(indexPath, `${JSON.stringify(store, null, 2)}\n`, "utf8");
+function recordHookSession(payload: Record<string, unknown>, arbHome: string): void {
+  try {
+    recordAgySessionMetadata(payload, arbHome);
+  } catch (err) {
+    // Session discovery is advisory; the quota decision still belongs to this hook.
+    process.stderr.write(`[arb quota-guard] Could not update session index: ${(err as Error).message}\n`);
+  }
 }
 
 function triggerBackgroundQuotaRefresh(skillDir: string, arbHome: string): void {
@@ -241,7 +256,7 @@ export function handlePreInvocationHook(
     return "{}\n";
   }
 
-  recordAgySessionMetadata(payload, arbHome);
+  recordHookSession(payload, arbHome);
 
   const bucketId = resolveActive5hBucketId(
     typeof payload.modelName === "string" ? payload.modelName : undefined,
@@ -311,7 +326,7 @@ export async function handleStopHook(
     return "{}\n";
   }
 
-  recordAgySessionMetadata(payload, arbHome);
+  recordHookSession(payload, arbHome);
 
   const reason = String(payload.terminationReason || "");
   const errStr = String(payload.error || "");
