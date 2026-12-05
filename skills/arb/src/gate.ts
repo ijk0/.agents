@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { ArbDatabase, ArbGuardError, generateId, type GateRecord } from "./db.ts";
 import { captureTree, computeProjectSlug, containsPath, resolveWorktree } from "./tree.ts";
 import { candidateDirectories, declaredDigest, digestInputs, gateViewHash, ignoredInputs } from "./inputs.ts";
-import { gateSandbox } from "./gate-sandbox.ts";
+import { gateSandbox, validateGatePlatform } from "./gate-sandbox.ts";
 
 function findTestXmlFiles(rootDir: string): string[] {
   const results: string[] = [];
@@ -55,6 +55,7 @@ export async function runHostGate(opts: {
   if (opts.expectReports !== undefined && (!Number.isSafeInteger(opts.expectReports) || opts.expectReports < 0)) {
     throw new ArbGuardError("INVALID_REPORT_COUNT", "expected report count must be a nonnegative integer");
   }
+  validateGatePlatform(opts.readDirs, opts.downstreamOutputs);
   const runDir = fs.realpathSync(opts.worktree);
   const realWorktree = resolveWorktree(runDir);
   const projectSlug = computeProjectSlug(realWorktree);

@@ -237,6 +237,14 @@ function hasTurnIdentity(row: AttemptRecord): boolean {
     (Array.isArray(labels) && labels.every(matches)));
 }
 
+// Older controllers registered these options before checking the host platform.
+// Only their pre-launch refusals are ineligible to establish a required policy.
+const requiredGatePolicies = `SELECT DISTINCT policy FROM gates g
+  WHERE g.project_slug=?1 AND g.task_id=?2 AND g.is_required=1 AND NOT (
+    g.status='failed' AND COALESCE(g.error_message,'') IN (
+      '--read-dir requires the macOS gate sandbox', '--downstream-output requires the macOS gate sandbox')
+    AND NOT EXISTS (SELECT 1 FROM gate_inputs i WHERE i.gate_id=g.gate_id))`;
+
 function effortMeets(actual: string, minimum: string | null): boolean {
   const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
   const floor = minimum ? levels.indexOf(minimum) : -1;
@@ -1497,9 +1505,13 @@ export class ArbDatabase {
             {reads:string; outputs:string; hidden_outputs:string; dependencies:string; visible_hash:string|null; end_inputs:string|null}|null;
           // The receipt can exclude only paths hidden when this command ran.
           const hidden: string[] = JSON.parse(proof?.hidden_outputs ?? "[]");
+          const reads: string[] = JSON.parse(proof?.reads ?? "[]");
+          const policy = gate.policy ? JSON.parse(gate.policy) : [];
+          const declaredReads = Array.isArray(policy[5]) ? policy[5] as string[] : [];
           if (!proof?.end_inputs || !proof.visible_hash ||
-              gateViewHash(inputs, dirs, hidden, [...JSON.parse(proof.outputs), ...JSON.parse(proof.reads)]) !== proof.visible_hash ||
-              declaredDigest(JSON.parse(proof.reads)) !== proof.dependencies) {
+              declaredReads.some(dir => !reads.includes(path.resolve(policy[0], dir))) ||
+              gateViewHash(inputs, dirs, hidden, [...JSON.parse(proof.outputs), ...reads]) !== proof.visible_hash ||
+              declaredDigest(reads) !== proof.dependencies) {
             throw new ArbGuardError("MISSING_FRESH_GATE", `rerun gate ${gate.gate_id} with its registered arguments ${gate.command}`);
           }
         }
@@ -1532,7 +1544,7 @@ export class ArbDatabase {
     // Check identities persist across fix rounds. Receipts belong to one writer.
     return this.db.query(`SELECT * FROM gates WHERE rowid IN (
       SELECT MAX(rowid) FROM gates WHERE project_slug=?1 AND task_id=?2 AND write_attempt_id=?3 GROUP BY policy
-        HAVING policy IN (SELECT policy FROM gates WHERE project_slug=?1 AND task_id=?2 AND is_required=1)
+        HAVING policy IN (${requiredGatePolicies})
       UNION SELECT MAX(rowid) FROM gates WHERE project_slug=?1 AND task_id=?2
     )`).all(task.project_slug, task.task_id, task.latest_write_attempt_id) as GateRecord[];
   }
@@ -1631,8 +1643,7 @@ export class ArbDatabase {
         gate.write_attempt_id !== writer.attempt_id) {
       throw new ArbGuardError("MISSING_FRESH_GATE", "latest host gate must pass on this implementation and tree");
     }
-    const pending = this.db.query(`SELECT 1 FROM (SELECT DISTINCT policy FROM gates
-        WHERE project_slug=?1 AND task_id=?2 AND is_required=1) r
+    const pending = this.db.query(`SELECT 1 FROM (${requiredGatePolicies}) r
       WHERE NOT EXISTS (SELECT 1 FROM gates g WHERE g.rowid=(
         SELECT MAX(rowid) FROM gates WHERE project_slug=?1 AND task_id=?2 AND policy=r.policy AND write_attempt_id=?3)
         AND g.status='passed' AND g.tree_hash=?4 AND g.start_tree_hash=?4) LIMIT 1`)

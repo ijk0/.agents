@@ -14,9 +14,15 @@ function ignoredOutput(root: string, directory: string): boolean {
   return ignored.status === 0 && tracked.status === 0 && !tracked.stdout;
 }
 
+export function validateGatePlatform(readDirs: string[] = [], downstream: string[] = []): void {
+  if (process.platform === "darwin") return;
+  if (downstream.length) throw new Error("--downstream-output requires the macOS gate sandbox");
+  if (readDirs.length) throw new Error("--read-dir requires the macOS gate sandbox");
+}
+
 export function gateSandbox(root: string, cwd: string, arbHome: string, command: string[], outputs: string[], reportDir?: string, readDirs: string[] = [], stages: {later?: string[]; downstream?: string[]} = {}) {
   const downstream = stages.downstream ?? [];
-  if (downstream.length && process.platform !== "darwin") throw new Error("--downstream-output requires the macOS gate sandbox");
+  validateGatePlatform(readDirs, downstream);
   const outputPath = (arg: string) => {
     const dir = path.resolve(cwd, arg);
     if (!ignoredOutput(root, dir)) throw new Error("gate output must be an ignored directory without tracked files: " + dir);

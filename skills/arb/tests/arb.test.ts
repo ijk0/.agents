@@ -395,6 +395,75 @@ afterEach(() => {
 });
 
 describe("arb adjudication and worker lifecycle", () => {
+  test("Linux rejects unsupported required gate options before changing the task or its policies", () => {
+    const args = taskArgs("linux-policy");
+    checked(["run", "--role", "implement", ...args]);
+    checked(["review", ...args]);
+    const allowed = ["gate", ...args, "--required", "--", "/usr/bin/true"];
+    checked(allowed);
+    checked(["accept", ...args]);
+    const preload = path.join(tempRoot, "linux.cjs");
+    fs.writeFileSync(preload, 'Object.defineProperty(process, "platform", { value: "linux" });');
+    const db = new ArbDatabase(arbHome);
+    const task = () => db.getTask(computeProjectSlug(repoDir), "linux-policy");
+    try {
+      const accepted = task();
+      expect(accepted?.status).toBe("accepted");
+      for (const flag of ["--read-dir", "--downstream-output"]) {
+        const invalid = spawnSync(process.execPath, ["--preload", preload, ARB_BIN, "gate", ...args,
+          "--required", flag, "dependency", "--", "/usr/bin/true"], {
+          cwd: repoDir, env: {...process.env, ARB_HOME: arbHome}, encoding: "utf8",
+        });
+        expect(invalid.status).toBe(1);
+        expect(invalid.stderr).toContain(flag + " requires the macOS gate sandbox");
+        expect(task()).toEqual(accepted);
+        expect(db.db.query("SELECT count(*) AS n FROM gates").get()).toEqual({n:1});
+        expect(db.db.query("SELECT count(*) AS n FROM worktree_locks").get()).toEqual({n:0});
+      }
+    } finally { db.close(); }
+    checked(allowed);
+    checked(["accept", ...args]);
+  }, 15000);
+
+  test("an older gate receipt must cover every declared dependency to be reused", () => {
+    const args = taskArgs("gate-evidence");
+    checked(["run", "--role", "implement", ...args]);
+    checked(["review", ...args]);
+    const gateArgs = ["gate", ...args, "--read-dir", mockBinDir, "--", "/usr/bin/true"];
+    checked(gateArgs);
+    const db = new Database(path.join(arbHome, "state.db"));
+    try {
+      db.query("UPDATE gate_inputs SET reads='[]', dependencies=?").run(new Bun.CryptoHasher("sha256").digest("hex"));
+    } finally { db.close(); }
+    expect(runArb(["accept", ...args]).stderr).toContain("MISSING_FRESH_GATE");
+    checked(gateArgs); checked(["accept", ...args]);
+  }, 12000);
+
+  test("a historical unsupported gate failure does not poison a corrected required policy", () => {
+    const args = taskArgs("old-linux-policy");
+    checked(["run", "--role", "implement", ...args]);
+    checked(["review", ...args]);
+    const db = new ArbDatabase(arbHome);
+    try {
+      const dir = fs.realpathSync(repoDir);
+      const projectSlug = computeProjectSlug(dir);
+      const command = ["/usr/bin/true"];
+      for (const [option, argument] of [["--read-dir", ["deps"]], ["--downstream-output", {downstream:["out"]}]] as const) {
+        const gateId = "legacy-" + option;
+        db.recordGateStart({gateId, taskId:"old-linux-policy", projectSlug, worktree:dir, command:JSON.stringify(command),
+          policy:JSON.stringify([dir, command, null, null, [], argument]), required:true, logPath:gateId, startedAtMs:Date.now()});
+        db.finalizeGate({gateId, status:"failed", exitCode:1, treeHash:computeTreeHash(dir), freshReports:0, staleReports:0,
+          errorMessage:option + " requires the macOS gate sandbox"});
+      }
+    } finally { db.close(); }
+    expect(runArb(["accept", ...args]).stderr).toContain("MISSING_FRESH_GATE");
+    checked(["gate", ...args, "--required", "--", "/usr/bin/true"]);
+    checked(["accept", ...args]);
+    expect(runArb(["gate", ...args, "--required", "--", "/usr/bin/false"]).status).toBe(1);
+    checked(["gate", ...args, "--required", "--", "/usr/bin/true"]);
+    expect(runArb(["accept", ...args]).stderr).toContain("MISSING_FRESH_GATE");
+  }, 12000);
+
 
   for (const declared of [true, false]) test("required gates converge and bind consumer inputs, declared downstream=" + declared, () => {
     const args = taskArgs("pipeline");
