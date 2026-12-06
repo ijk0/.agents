@@ -1,11 +1,15 @@
 ---
 name: arb
-description: "Use Arbiter from the host session for multi-step repository work that needs delegated implementation, independent model-family review, host tests and recorded acceptance. Workers complete their assigned brief directly."
+description: "Use Arbiter from the host session to delegate bounded repository work or coordinate changes that require independent review and recorded acceptance. Workers complete their assigned brief directly."
 ---
 
-# `arb`: Multi-Engine Orchestration & Cross-Family Adjudication
+# Arbiter
 
-The main session is the **Arbiter**: it plans, decomposes, writes briefs, dispatches bounded tasks through `arb`, runs host gates, reads `.reply.md` summaries, and adjudicates (`arb accept` / `arb reject`). **Never flood the main context with raw diffs, whole-file dumps, or build logs**, and **require an independent cross-family approval for important changes**.
+## Choose the workflow
+
+Handle low-risk work in the host when it can finish and verify the result more easily than it can brief a worker and check the reply. Delegate directly to one worker when that saves effort or the user requests delegation. Give the worker a bounded outcome, verify the result, and complete any actions that require host permissions.
+
+Follow §4 for important changes or when design review or recorded acceptance is required. Important changes require independent cross-family approval. For routine dispatch use the configured roles, the CLI reference below and the worker’s `.reply.md`. Consult Arbiter source to investigate its implementation or a discrepancy with documented CLI behavior.
 
 ## 1. CLI Quick Reference
 
@@ -99,9 +103,9 @@ arb resolve-review <dissenting-attempt-id> --note "<host evidence and ruling>"
 
 ## 3. Task Brief Contract
 
-Store every brief at a unique expanded absolute path under `/Users/<user>/.arb/briefs/<project-slug>/<timestamp>-<task>.md` (never `/tmp`, never inside the target repo). Keep briefs lean: name file paths and line ranges instead of pasting large source files.
+Store each brief outside the target repository at a unique expanded absolute path under `/Users/<user>/.arb/briefs/<project-slug>/<timestamp>-<task>.md`. Obtain `projectSlug` from `arb status -C <repo> --json` when needed. A routine brief states the outcome, permitted scope and how to verify the result. Refer to relevant paths and line ranges.
 
-### Implementation Brief (9 required sections, in order)
+### Implementation Brief for the Heavy-Task Loop (9 required sections, in order)
 
 1. **Title, repository path and brief location.** Identify the target checkout and keep the brief in the host's briefs directory.
 2. **Read first.** Name source files, spec sections and test precedents. Attach each required prior brief, reply or manifest with `arb run --input-file <file>`. The worker receives the selected text in its frozen brief.
