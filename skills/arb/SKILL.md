@@ -7,7 +7,13 @@ description: "Use Arbiter from the host session to delegate bounded repository w
 
 ## Choose the workflow
 
-Handle low-risk work in the host when it can finish and verify the result more easily than it can brief a worker and check the reply. Delegate directly to one worker when that saves effort or the user requests delegation. Give the worker a bounded outcome, verify the result, and complete any actions that require host permissions.
+Keep a short, self-contained task or a lookup with a known target in the host when it is cheaper to complete and check there. Judge each prerequisite of a larger request as a whole. If discovering the inputs or assembling the evidence will take repeated tool calls, delegate as soon as you can describe the outcome. Use `explore` (Codex by default) for read-only evidence gathering. Use the configured role for specialist work and honor explicit delegation and engine choices.
+
+Give collection and verification to the worker with authorized access to the source. When the requested collection uses a local command already approved in the user's Codex profile, launch a standard Codex job in the target workspace. Specify the source, permitted operations, output directory and verification in its brief. Its reply and artifacts provide external evidence for subsequent Arb attempts.
+
+```bash
+codex exec --sandbox workspace-write -C "$repo" -o "$reply" - < "$brief"
+```
 
 Follow §4 for important changes or when design review or recorded acceptance is required. Important changes require independent cross-family approval. For routine dispatch use the configured roles, the CLI reference below and the worker’s `.reply.md`. Consult Arbiter source to investigate its implementation or a discrepancy with documented CLI behavior.
 
@@ -76,14 +82,16 @@ arb resolve-review <dissenting-attempt-id> --note "<host evidence and ruling>"
 | :--- | :--- | :--- | :--- | :--- |
 | `implement` | `codex:gpt-6.2-sol@max` | `codex-sol-max` | `agy-neon-xhigh`, `claude-sonnet-max`, `pi-sol-max`, `pi-deepseek-flash` | `workspace-write` |
 | `implement_fast` | `agy:gemini-4-neon-xhigh` | `codex-sol-high` | `agy-hydrogen-xhigh`, `pi-deepseek-flash` | `workspace-write` |
-| `debug` | `claude:claude-sonnet-5-5@max` | `codex-astra-max` (`codex-sol-max`) | `agy-sonnet-high`, `pi-sonnet-max`, `pi-deepseek-flash` | `read-only` (`ro-probe.sb`) |
-| `debug_fix` | `claude:claude-sonnet-5-5@max` | `codex-sol-max` | `agy-sonnet-high`, `pi-sonnet-max`, `pi-deepseek-flash` | `workspace-write` |
+| `debug` | `agy:gemini-4-neon-xhigh` | `codex-astra-max` (`codex-sol-max`) | `agy-sonnet-high`, `pi-sonnet-max`, `pi-deepseek-flash` | `read-only` (`ro-probe.sb`) |
+| `debug_fix` | `agy:gemini-4-neon-xhigh` | `codex-sol-max` | `agy-sonnet-high`, `pi-sonnet-max`, `pi-deepseek-flash` | `workspace-write` |
 | `explore` | `codex:gpt-6.2-astra@xhigh` | `codex-astra-xhigh` | `agy-neon-xhigh`, `pi-astra-xhigh`, `pi-deepseek-flash` | `read-only` (native Codex profile) |
 | `audit` | `agy:gemini-4-carbon-high` | `codex-astra-max` | `claude-opus-max`, `pi-deepseek-flash` | `read-only` (`ro-probe.sb`) |
 | `design_review` | `codex:gpt-6.2-astra@max` | `codex-astra-max` | `agy-carbon-high`, `claude-sonnet-max`, `agy-sonnet-high` | `read-only` (native Codex profile) |
 | `cold_review` | `codex:gpt-6.2-astra@xhigh` (`max` on `--important`) | `codex-astra-xhigh` / `codex-sol-max` | `agy-carbon-high`, `pi-deepseek-flash` | `read-only` (native Codex profile) |
-| `cross_review` | `claude:claude-sonnet-5-5@max` | `codex-astra-max` (when non-GPT wrote) | `agy-carbon-high`, `agy-sonnet-high`, `pi-sonnet-max`, `pi-deepseek-flash` | `read-only` (`ro-probe.sb`) |
+| `cross_review` | `agy:gemini-4-neon-xhigh` | `codex-astra-max` (when non-GPT wrote) | `agy-carbon-high`, `agy-sonnet-high`, `pi-sonnet-max`, `pi-deepseek-flash` | `read-only` (`ro-probe.sb`) |
 | `cross_review_alt` | `agy:gemini-4-carbon-high` | `codex-astra-max` (when non-GPT wrote) | `agy-sonnet-high`, `pi-deepseek-flash` | `read-only` (`ro-probe.sb`) |
+
+The default reviewers span GPT and Gemini. For `--three-way`, supply `--cross-model <route>` from a third family independent of all contributing writers. Use the same override with `--important` when both GPT and Gemini contributed.
 
 **Quota & Tier Policy**:
 - **Codex (`gpt-6.2-sol` / `gpt-6.2-astra`) covers every sub-function**: pass `--codex` on any `arb run` (or `arb set role <role> codex`) to run on OpenAI Codex immediately.
@@ -146,7 +154,7 @@ Shorter structure: Title + outside-repo location statement, exact question, scop
    - **Acceptance.** Run `arb accept --task <id> -C <repo> [--important]`. Every registered leg must match the writer, tree, frozen brief, family and minimum effort and return one dedicated `ARB-VERDICT: ACCEPT` line. A single-leg reviewer or the important cross leg must be independent of every family with a surviving contribution in this worktree, including changes from other tasks. Important tasks require two distinct families, three-way tasks require three. The latest gate and each required policy must pass on the current writer and inputs.
    - **Existing ledgers.** The first ledger command migrates to schema 7. New acceptance requires current-turn evidence from Codex and agy. Rerun affected review legs or dispatch a fresh writer when the historical attempt lacks that evidence. To accept a pending schema 5 candidate, obtain fresh reviews and rerun its required gates. Older writers that lack input fingerprints need a fresh dispatch. An unknown contributing writer is reported with its attempt ID and a surviving path when available. Clean or independently regenerate the affected input before dispatching the next writer.
    - **Fix rounds.** Wait for the active writer to finish or cancel it, then reject and dispatch the scoped fix. Pass the fix brief path to `arb review`. Each reviewer receives the frozen root requirements, current fix and current writer's reply. Its diff starts at the root writer’s starting revision. Rerun every required gate. For a demonstrably incorrect finding, record objective evidence with `arb resolve-review <attempt-id> --task <id> -C <repo> --note <ruling>` and obtain fresh approvals. A new writer on the same tree, build inputs and root contract retains earlier dissent and host rulings. Gate-generated outputs preserve that association. The acceptance receipt includes each ruling on this candidate.
-   - **Retry one review leg.** Use `arb status --task <id> -C <repo> --json` to find the leg's generated `brief_path`, role, engine, model, and effort. For a tool failure or exit 6 (`INVALID_FORMAT`), start a fresh `arb run` with those values and the unmodified generated brief. For example, `arb run --role cross_review --engine claude --model claude-sonnet-5-5 --effort max --task <id> --brief <generated-cross-review.md> -C <repo>`. Starting an acceptance review role outside an active `arb review` round or with a modified/arbitrary brief is rejected. Use a fix brief for substantive findings. A fresh full `arb review` keeps the task's highest required leg count.
+   - **Retry one review leg.** Use `arb status --task <id> -C <repo> --json` to find the leg's generated `brief_path`, role, engine, model, and effort. For a tool failure or exit 6 (`INVALID_FORMAT`), start a fresh `arb run` with those values and the unmodified generated brief. Use `arb run --role <recorded-role> --engine <recorded-engine> --model <recorded-model> --effort <recorded-effort> --task <id> --brief <generated-brief.md> -C <repo>`. Starting an acceptance review role outside an active `arb review` round or with a modified/arbitrary brief is rejected. Use a fix brief for substantive findings. A fresh full `arb review` keeps the task's highest required leg count.
    - **2nd-Hit Stop Rule.** A second independent rejection of the same `(subsystem, kind)` in the project stops point fixes for that task. Repeating the same decision on one writer is idempotent. Supply a stable `--decision-id` for retries across writer changes. Enumerate the affected operations in the Contract Table, complete design review, then run `arb reset-stop` and dispatch the comprehensive fix. If the host approved a replacement contract, use `arb reset-stop --task <id> -C <repo> --brief <approved-contract.md>` to freeze it against the original comparison baseline. An ordinary reset keeps the existing contract.
 
 ---

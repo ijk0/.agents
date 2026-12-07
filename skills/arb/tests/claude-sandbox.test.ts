@@ -71,7 +71,7 @@ function brief(ledger: string, name: string) {
 }
 
 async function arbRun(args: string[], cwd: string, env: Record<string, string>) {
-  const proc = Bun.spawn([process.execPath, ARB, "run", ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn([process.execPath, ARB, "run", "--engine", "claude", "--model", "claude-sonnet-5-5", ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
   const [code, stdout, stderr] = await Promise.all([
     proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
   ]);

@@ -338,35 +338,15 @@ export function defaultConfig(): ArbConfig {
     },
     roles: {
       implement: { engine: "codex", model: "gpt-6.2-sol", effort: "max", sandbox: "workspace-write" },
-      implement_fast: {
-        engine: "agy",
-        model: "gemini-4-neon",
-        effort: "xhigh",
-        sandbox: "workspace-write",
-      },
-      debug: { engine: "claude", model: "claude-sonnet-5-5", effort: "max", sandbox: "read-only" },
-      debug_fix: {
-        engine: "claude",
-        model: "claude-sonnet-5-5",
-        effort: "max",
-        sandbox: "workspace-write",
-      },
+      implement_fast: parseRouteShorthand("agy-neon-xhigh", "workspace-write"),
+      debug: parseRouteShorthand("agy-neon-xhigh", "read-only"),
+      debug_fix: parseRouteShorthand("agy-neon-xhigh", "workspace-write"),
       explore: { engine: "codex", model: "gpt-6.2-astra", effort: "xhigh", sandbox: "read-only" },
       audit: { engine: "agy", model: "gemini-4-carbon", effort: "high", sandbox: "read-only" },
       design_review: { engine: "codex", model: "gpt-6.2-astra", effort: "max", sandbox: "read-only" },
       cold_review: { engine: "codex", model: "gpt-6.2-astra", effort: "xhigh", sandbox: "read-only" },
-      cross_review: {
-        engine: "claude",
-        model: "claude-sonnet-5-5",
-        effort: "max",
-        sandbox: "read-only",
-      },
-      cross_review_alt: {
-        engine: "agy",
-        model: "gemini-4-carbon",
-        effort: "high",
-        sandbox: "read-only",
-      },
+      cross_review: parseRouteShorthand("agy-neon-xhigh", "read-only"),
+      cross_review_alt: parseRouteShorthand("agy-carbon-high", "read-only"),
     },
   };
 }
