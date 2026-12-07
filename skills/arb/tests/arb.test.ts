@@ -4,6 +4,7 @@ import { ArbDatabase } from "../src/db.ts";
 import { recordAgySessionMetadata } from "../src/quota.ts";
 import { claudeProjectSlug, createEngineSandbox } from "../src/sandbox.ts";
 import { computeTreeHash, computeProjectSlug, resolveWorktree } from "../src/tree.ts";
+import { evidenceFingerprint } from "../src/inputs.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -33,24 +34,24 @@ let arbHome = "";
 let repoDir = "";
 let mockBinDir = "";
 
-function runArb(args: string[], extraEnv?: Record<string, string>) {
-  return spawnSync(process.execPath, [ARB_BIN, ...args], {
-    cwd: repoDir,
-    env: {
-      ...process.env,
-      ARB_HOME: arbHome,
-      CODEX_HOME: path.join(tempRoot, "codex"),
-      NO_COLOR: "",
-      ARB_CODEX_BIN: path.join(mockBinDir, "mock-codex"),
-      ARB_CLAUDE_BIN: path.join(mockBinDir, "mock-claude"),
-      ARB_AGY_BIN: path.join(mockBinDir, "mock-agy"),
-      ARB_AGY_SOURCE_STATE: path.join(tempRoot, "agy-source"),
-      ARB_PI_BIN: path.join(mockBinDir, "mock-pi"),
-      ARB_PI_SOURCE_AGENT_DIR: path.join(tempRoot, "pi-source-agent"),
-      ...extraEnv,
-    },
-    encoding: "utf8",
-  });
+function arbEnvironment(extraEnv?: Record<string, string>) {
+  return {
+    ...process.env,
+    ARB_HOME: arbHome,
+    CODEX_HOME: path.join(tempRoot, "codex"),
+    NO_COLOR: "",
+    ARB_CODEX_BIN: path.join(mockBinDir, "mock-codex"),
+    ARB_CLAUDE_BIN: path.join(mockBinDir, "mock-claude"),
+    ARB_AGY_BIN: path.join(mockBinDir, "mock-agy"),
+    ARB_AGY_SOURCE_STATE: path.join(tempRoot, "agy-source"),
+    ARB_PI_BIN: path.join(mockBinDir, "mock-pi"),
+    ARB_PI_SOURCE_AGENT_DIR: path.join(tempRoot, "pi-source-agent"),
+    ...extraEnv,
+  };
+}
+
+function runArb(args: string[], extraEnv?: Record<string, string>, input?: string) {
+  return spawnSync(process.execPath, [ARB_BIN, ...args], { cwd: repoDir, env: arbEnvironment(extraEnv), encoding: "utf8", input });
 }
 
 function taskArgs(id = "audit") {
@@ -135,6 +136,11 @@ if (mode === "orphan_fixture") {
 
 if (mode === "sleep") {
   await Bun.sleep(600);
+}
+if (process.env.MOCK_CODEX_READY) {
+  fs.writeFileSync(process.env.MOCK_CODEX_READY, "started");
+  for (let i = 0; i < 300 && !fs.existsSync(process.env.MOCK_CODEX_READY + ".release"); i++) await Bun.sleep(25);
+  if (!fs.existsSync(process.env.MOCK_CODEX_READY + ".release")) process.exit(9);
 }
 if (mode === "write_file" || mode === "write_missing_model" || mode === "write_truncated") {
   fs.writeFileSync("app.txt", "v2-implemented\\n", "utf8");
@@ -398,6 +404,209 @@ afterEach(() => {
 });
 
 describe("arb adjudication and worker lifecycle", () => {
+  test("project resolves the current briefs directory without opening a ledger or revealing previous tasks", () => {
+    const subdir = path.join(repoDir, "nested");
+    fs.mkdirSync(subdir);
+    const project = computeProjectSlug(repoDir);
+    const expected = { worktree: fs.realpathSync(repoDir), projectSlug: project, briefsDir: path.join(arbHome, "briefs", project) };
+    const args = ["project", "-C", subdir];
+    expect(JSON.parse(checked([...args, "--json"]).stdout)).toEqual(expected);
+    expect(fs.existsSync(path.join(arbHome, "state.db"))).toBe(false);
+    checked(["run", "--role", "explore", ...taskArgs("previous-task")]);
+    expect(checked(args).stdout.trim()).toBe(expected.briefsDir);
+    expect(JSON.parse(checked([...args, "--json"]).stdout)).toEqual(expected);
+  });
+
+  test("a plan in the primary checkout is implemented, reviewed, gated and accepted in its linked worktree", () => {
+    const git = (dir: string, ...args: string[]) => {
+      const result = spawnSync("git", ["-C", dir, ...args], {encoding: "utf8"});
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trimEnd();
+    };
+    const base = git(repoDir, "rev-parse", "HEAD");
+    fs.writeFileSync(path.join(repoDir, "app.txt"), "staged primary edit\n");
+    git(repoDir, "add", "app.txt");
+    fs.appendFileSync(path.join(repoDir, "app.txt"), "unstaged primary edit\n");
+    const index = git(repoDir, "ls-files", "--stage");
+    const primaryDiff = git(repoDir, "diff", "HEAD");
+    const plan = JSON.parse(checked(["run", "--role", "explore", "--json", ...taskArgs("plan")],
+      { MOCK_REPLY: "Plan for task branch." }).stdout).attempts[0];
+
+    const linked = path.join(tempRoot, "implementation");
+    git(repoDir, "worktree", "add", "-b", "task-branch", linked, base);
+    const project = JSON.parse(checked(["project", "-C", linked, "--json"]).stdout);
+    expect(project.projectSlug).not.toBe(plan.project_slug);
+    const brief = path.join(project.briefsDir, "implementation.md");
+    fs.mkdirSync(project.briefsDir, { recursive: true });
+    fs.writeFileSync(brief, "Implement the supplied plan in task-branch from " + base);
+    const task = ["--task", "implement-plan"];
+    const writer = ["run", "--role", "implement", "--brief", brief, "--input-file", plan.reply_path, ...task];
+    expect(runArb([...writer, "--fork", plan.attempt_id, "-C", linked]).stderr).toContain("SESSION_SCOPE_MISMATCH");
+    const marker = path.join(tempRoot, "worktree-writer");
+    const attempt = JSON.parse(checked([...writer, "--detach", "--json", "-C", linked],
+      { MOCK_CODEX_BEHAVIOR: "write_file", MOCK_CODEX_READY: marker }).stdout);
+    try {
+      const active = JSON.parse(checked(["status", "--json", "-C", linked]).stdout);
+      expect(active.locks).toMatchObject([{worktree: project.worktree, owner_id: attempt.attempt_id}]);
+      expect(JSON.parse(checked(["status", "--json", "-C", repoDir]).stdout).locks).toEqual([]);
+      expect(JSON.parse(checked(["status", "--all", "--json"]).stdout).locks).toHaveLength(1);
+      expect(runArb([...writer, "--recover", "-C", repoDir]).stderr).toContain("DISPATCH_WORKTREE_MISMATCH");
+    } finally { fs.writeFileSync(marker + ".release", "done"); }
+    checked(["wait", attempt.attempt_id]);
+    expect(git(linked, "branch", "--show-current")).toBe("task-branch");
+    expect(fs.readFileSync(path.join(linked, "app.txt"), "utf8")).toBe("v2-implemented\n");
+    expect(fs.readFileSync(path.join(arbHome, "logs", "inputs", attempt.attempt_id, "brief.md"), "utf8"))
+      .toContain("Plan for task branch.");
+    const review = JSON.parse(checked(["review", "--json", "--brief", brief, ...task, "-C", linked]).stdout);
+    expect(review.attempts[0].worktree).toBe(project.worktree);
+    checked(["gate", "--required", ...task, "-C", linked, "--", "grep", "-Fx", "v2-implemented", "app.txt"]);
+    checked(["accept", ...task, "-C", linked]);
+    expect(runArb(["accept", ...task, "-C", repoDir]).stderr).toContain("UNKNOWN_TASK");
+    // Older runs could reuse a literal brief in different checkouts. Recovery stays local.
+    checked(["run", "--role", "explore", "--brief", brief, ...task, "-C", repoDir]);
+    const recovered = JSON.parse(checked([...writer, "--recover", "--detach", "--json", "-C", linked]).stdout);
+    expect(recovered).toMatchObject({ attempt_id: attempt.attempt_id, worktree: project.worktree, recovered: true });
+    expect(git(repoDir, "rev-parse", "HEAD")).toBe(base);
+    expect(git(repoDir, "ls-files", "--stage")).toBe(index);
+    expect(git(repoDir, "diff", "HEAD")).toBe(primaryDiff);
+  }, 20_000);
+
+  test("recovery launches an undispatched brief once across concurrent callers and returns its original reply", async () => {
+    const args = ["run", "--recover", "--role", "explore", ...taskArgs("paused")];
+    const launches = [1, 2].map(() => Bun.spawn([process.execPath, ARB_BIN, ...args, "--detach", "--json"], {
+      cwd: repoDir, env: arbEnvironment({ MOCK_CODEX_BEHAVIOR: "sleep", MOCK_REPLY: "Original measurements." }),
+      stdout: "pipe", stderr: "pipe",
+    }));
+    const rows = await Promise.all(launches.map(async proc => {
+      const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      expect(code, err).toBe(0);
+      return JSON.parse(out);
+    }));
+    expect(rows[0].attempt_id).toBe(rows[1].attempt_id);
+    checked(["wait", rows[0].attempt_id]);
+    fs.writeFileSync(rows[0].reply_path, "Unrelated public reply.");
+    expect(checked(args).stdout).toContain("Original measurements.");
+    expect(JSON.parse(checked(["status", "--task", "paused", "--json"]).stdout).attempts).toHaveLength(1);
+    expect(fs.readFileSync(rows[0].result_path, "utf8").match(/\[arb:codex\] spawn /g)).toHaveLength(1);
+    expect(runArb([...args, "--effort", "low"]).stderr).toContain("DISPATCH_MISMATCH");
+    fs.appendFileSync(rows[0].brief_path, "\nRevised question.");
+    expect(runArb(args).stderr).toContain("DISPATCH_MISMATCH");
+  }, 15_000);
+
+  test("one stdin submission publishes its brief and dispatches, and a repeated request recovers it", () => {
+    const args = ["run", "--task", "intake", "--role", "explore", "--submit", "one.md", "--json"];
+    const body = "Investigate only the supplied fixture.\n";
+    const first = runArb(args, {}, body);
+    expect(first.status, first.stderr).toBe(0);
+    const row = JSON.parse(first.stdout).attempts[0];
+    expect(fs.readFileSync(row.brief_path, "utf8")).toBe(body);
+    expect(runArb(args, {}, "different assignment").stderr).toContain("DISPATCH_MISMATCH");
+    expect(runArb([...args, "--task", "other-task"], {}, body).stderr).toContain("DISPATCH_MISMATCH");
+    const again = runArb(args, {}, body);
+    expect(again.status, again.stderr).toBe(0);
+    expect(JSON.parse(again.stdout).attempts[0].attempt_id).toBe(row.attempt_id);
+    const alias = path.join(tempRoot, "brief-alias.md");
+    fs.symlinkSync(row.brief_path, alias);
+    const recovered = checked(["run", "--recover", "--task", "intake", "--role", "explore", "--brief", alias, "--detach", "--json"]);
+    expect(JSON.parse(recovered.stdout)).toMatchObject({ attempt_id: row.attempt_id, recovered: true });
+    expect(JSON.parse(checked(["status", "--task", "intake", "--json"]).stdout).attempts).toHaveLength(1);
+    expect(fs.readFileSync(row.brief_path, "utf8")).toBe(body);
+    expect(runArb(["run", "--submit", "../outside.md"], {}, body).status).toBe(1);
+    expect(runArb(["run", "--submit", "empty.md"], {}, "\n").status).toBe(1);
+  }, 10_000);
+
+  test("schema 7 attempts remain recoverable and a failed turn is returned without rerunning it", () => {
+    const args = ["run", "--role", "explore", ...taskArgs("archived"), "--json"];
+    const first = runArb(args, { MOCK_CODEX_BEHAVIOR: "empty" });
+    expect(first.status).toBe(3);
+    const original = JSON.parse(first.stdout).attempts[0];
+    const legacy = new Database(path.join(arbHome, "state.db"));
+    try { legacy.exec("DROP TABLE attempt_evidence; PRAGMA user_version=7"); } finally { legacy.close(); }
+    const again = runArb([...args, "--recover"]);
+    expect(again.status).toBe(3);
+    expect(JSON.parse(again.stdout).attempts[0].attempt_id).toBe(original.attempt_id);
+    expect(JSON.parse(checked(["status", "--task", "archived", "--json"]).stdout).attempts).toHaveLength(1);
+  }, 10_000);
+
+  test("a standalone proposal and its design review finish as read-only deliverables", () => {
+    const args = taskArgs("proposal");
+    const first = JSON.parse(checked(["run", "--role", "explore", "--json", ...args], { MOCK_REPLY: "Proposed plan." }).stdout).attempts[0];
+    const review = path.join(path.dirname(first.brief_path), "design.md");
+    fs.writeFileSync(review, "Review the attached proposal.");
+    const leg = JSON.parse(checked(["run", "--role", "design_review", "--task", "proposal", "--brief", review,
+      "--input-file", first.reply_path, "--json"], { MOCK_REPLY: "Design findings." }).stdout).attempts[0];
+    expect(leg).toMatchObject({ status: "completed", permission_mode: "read-only", review_round: null });
+    expect(fs.readFileSync(leg.reply_path, "utf8").trim()).toBe("Design findings.");
+    const ledger = new ArbDatabase(arbHome);
+    try {
+      expect(ledger.getTask(computeProjectSlug(repoDir), "proposal")).toMatchObject({ latest_write_attempt_id: null, review_round: null });
+      expect(ledger.db.query("SELECT count(*) AS count FROM gates").get()).toEqual({count: 0});
+    } finally { ledger.close(); }
+    expect(runArb(["accept", ...args]).stderr).toContain("MISSING_IMPLEMENTATION");
+  }, 10_000);
+
+  test("a stable evidence receipt covers ignored inputs and a changing capture cannot produce a reply", async () => {
+    fs.writeFileSync(path.join(repoDir, ".gitignore"), ".scratch/\n");
+    const dir = path.join(repoDir, ".scratch");
+    fs.mkdirSync(dir);
+    const file = path.join(dir, "capture.bin");
+    fs.writeFileSync(file, Buffer.from([0, 128, 255]));
+    const args = ["run", "--role", "explore", "--evidence", ".scratch", ...taskArgs("capture")];
+    const row = JSON.parse(checked([...args, "--json"]).stdout).attempts[0];
+    expect(row.evidence).toEqual([{ path: fs.realpathSync(dir), start_fingerprint: evidenceFingerprint(dir), end_fingerprint: evidenceFingerprint(dir) }]);
+
+    const ready = path.join(tempRoot, "capture-ready");
+    const attempt = JSON.parse(checked([...args, "--detach", "--json"], { MOCK_CODEX_READY: ready }).stdout);
+    try {
+      for (let i = 0; i < 200 && !fs.existsSync(ready); i++) await Bun.sleep(25);
+      expect(fs.existsSync(ready)).toBe(true);
+      fs.appendFileSync(file, Buffer.from([42]));
+    } finally { fs.writeFileSync(ready + ".release", "done"); }
+    const outcome = runArb(["wait", attempt.attempt_id, "--json"]);
+    expect(outcome.status).toBe(1);
+    const failed = JSON.parse(outcome.stdout).attempts[0];
+    expect(failed.status).toBe("failed");
+    expect(failed.error_message).toContain("EVIDENCE_CHANGED");
+    expect(failed.evidence[0].start_fingerprint).not.toBe(failed.evidence[0].end_fingerprint);
+    expect(fs.existsSync(failed.reply_path)).toBe(false);
+    expect(failed.start_tree_hash).toBe(failed.end_tree_hash);
+  }, 15_000);
+
+  test("evidence fingerprints include empty directories, same-byte replacements and missing or linked inputs", () => {
+    const dir = path.join(tempRoot, "capture");
+    fs.mkdirSync(dir);
+    const file = path.join(dir, "record");
+    fs.writeFileSync(file, "bytes");
+    const stable = evidenceFingerprint(dir);
+    fs.mkdirSync(path.join(dir, "another-run"));
+    expect(evidenceFingerprint(dir)).not.toBe(stable);
+    const original = evidenceFingerprint(file);
+    fs.writeFileSync(path.join(dir, "replacement"), "bytes");
+    fs.renameSync(path.join(dir, "replacement"), file);
+    expect(evidenceFingerprint(file)).not.toBe(original);
+    fs.symlinkSync(file, path.join(dir, "link"));
+    expect(() => evidenceFingerprint(dir)).toThrow("regular file or directory");
+    const args = ["run", "--role", "explore", ...taskArgs("missing"), "--evidence", path.join(dir, "absent")];
+    expect(runArb(args).stderr).toContain("EVIDENCE_UNAVAILABLE");
+    expect(runArb(["run", "--role", "implement", ...taskArgs("writer"), "--evidence", file]).stderr).toContain("INVALID_EVIDENCE_SCOPE");
+  }, 10_000);
+
+  test("reconciliation cannot publish an analysis with incomplete evidence verification", () => {
+    const file = path.join(tempRoot, "external-log");
+    fs.writeFileSync(file, "collected");
+    const args = ["run", "--role", "explore", "--evidence", file, ...taskArgs("interrupted-check"), "--json"];
+    const row = JSON.parse(checked(args).stdout).attempts[0];
+    const ledger = new ArbDatabase(arbHome);
+    try {
+      fs.unlinkSync(row.reply_path);
+      ledger.db.query("UPDATE attempts SET status='unknown', pid=NULL, launch_pid=NULL WHERE attempt_id=?").run(row.attempt_id);
+      ledger.db.query("UPDATE attempt_evidence SET end_fingerprint=NULL WHERE attempt_id=?").run(row.attempt_id);
+      ledger.reconcile({ worktree: fs.realpathSync(repoDir) });
+      expect(ledger.getAttempt(row.attempt_id)).toMatchObject({ status: "failed", error_message: "EVIDENCE_UNVERIFIED: " + file });
+      expect(fs.existsSync(row.reply_path)).toBe(false);
+    } finally { ledger.close(); }
+  }, 10_000);
+
   test("Linux rejects unsupported required gate options before changing the task or its policies", () => {
     const args = taskArgs("linux-policy");
     checked(["run", "--role", "implement", ...args]);
@@ -709,7 +918,7 @@ describe("arb adjudication and worker lifecycle", () => {
     checked(["status","--json",...args]);
     const upgraded = new Database(path.join(arbHome,"state.db"),{readonly:true});
     try {
-      expect(upgraded.query("PRAGMA user_version").get()).toEqual({user_version:7});
+      expect(upgraded.query("PRAGMA user_version").get()).toEqual({user_version:8});
       expect(upgraded.query("SELECT status,latest_write_attempt_id,review_round FROM tasks").get()).toEqual(oldTask);
       expect(upgraded.query("SELECT is_required FROM gates").get()).toEqual({is_required:1});
     } finally { upgraded.close(); }

@@ -33,6 +33,7 @@ import {
   deriveArtifactPaths,
   hashFileSha256,
   nextReviewBriefPath,
+  publishBrief,
 } from "./brief.ts";
 import {
   colorEngineOrFamily,
@@ -43,7 +44,7 @@ import {
   renderQuotaBar,
   style,
 } from "./color.ts";
-import { ArbDatabase, ArbGuardError, type AttemptRecord } from "./db.ts";
+import { ArbDatabase, ArbGuardError, generateId, type AttemptRecord } from "./db.ts";
 import { runHostGate } from "./gate.ts";
 import { buildHandoffBundle } from "./handoff.ts";
 import {
@@ -54,7 +55,7 @@ import {
   readQuotaCache,
   resolveActive5hBucketId,
 } from "./quota.ts";
-import { captureTree, computeProjectSlug, computeTreeHash, containsPath, reviewBase, resolveWorktree } from "./tree.ts";
+import { captureTree, computeProjectSlug, computeTreeHash, containsPath, overlappingTrees, reviewBase, resolveWorktree } from "./tree.ts";
 import { ignoredInputs } from "./inputs.ts";
 import { protectedReviewEvidence } from "./review-evidence.ts";
 import { superviseGate, witnessSession } from "./process-tree.ts";
@@ -79,6 +80,7 @@ function printHelp(): void {
 
 ${h("Usage:")}
   ${c("arb")} [config] [--json] [--color | --no-color]
+  ${c("arb project")} [-C <dir>] [--json]
   ${c("arb set host")} <profile> [--effort <tier>] [--sync-agy]
   ${c("arb set role")} <role> <preset-or-codex-or-engine:model[@effort]> [--sandbox <read-only|workspace-write>]
   ${c("arb host")} [profile] [--print-cmd] [-- <extra-args...>]
@@ -86,9 +88,9 @@ ${h("Usage:")}
   ${c("arb quota")} [--json]
   ${c("arb handoff")} [codex-astra|codex-sol|claude-opus|...] [-C <dir>] [--no-launch] [--print-cmd] [--json]
 
-  ${c("arb run")} --role <role> --brief <file.md> [--input-file <text-file>]... [--task <id>] [-C <dir>] [--codex | --fallback-codex]
+  ${c("arb run")} --role <role> (--brief <file.md> | --submit <name.md> < brief.txt) [--input-file <text-file>]... [--evidence <file-or-dir>]... [--task <id>] [-C <dir>] [--codex | --fallback-codex]
           [--engine <codex|claude|agy|pi>] [--model <id>] [--effort <tier>]
-          [--resume <attempt-id> | --fork <attempt-id>] [--live] [--important] [--detach] [--json]
+          [--recover] [--resume <attempt-id> | --fork <attempt-id>] [--live] [--important] [--detach] [--json]
 
   ${c("arb review")} --brief <impl-brief.md> [--task <id>] [-C <dir>]
              [--reply <reply.md>] [--scope <text>] [--base <git-rev>]
@@ -117,6 +119,7 @@ function parseFlags(argv: string[]): {
   readDirs: string[];
   downstreamOutputs: string[];
   inputFiles: string[];
+  evidencePaths: string[];
 } {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
@@ -125,6 +128,7 @@ function parseFlags(argv: string[]): {
   const readDirs: string[] = [];
   const downstreamOutputs: string[] = [];
   const inputFiles: string[] = [];
+  const evidencePaths: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -143,12 +147,13 @@ function parseFlags(argv: string[]): {
       flags.help = true;
       continue;
     }
-    if (/^--(?:read-dir|output-dir|input-file|downstream-output)(?:=|$)/.test(arg)) {
+    if (/^--(?:read-dir|output-dir|input-file|downstream-output|evidence)(?:=|$)/.test(arg)) {
       const dir = arg.includes("=") ? arg.slice(arg.indexOf("=")+1) : argv[++i];
       if (!dir || dir.startsWith("--")) throw new Error(arg + " requires a path");
       if (arg.startsWith("--downstream-output")) downstreamOutputs.push(dir);
       else if (arg.startsWith("--read-dir")) readDirs.push(dir);
       else if (arg.startsWith("--input-file")) inputFiles.push(dir);
+      else if (arg.startsWith("--evidence")) evidencePaths.push(dir);
       else outputDirs.push(dir);
       continue;
     }
@@ -162,6 +167,7 @@ function parseFlags(argv: string[]): {
       const booleanFlags = new Set([
         "json",
         "detach",
+        "recover",
         "kill-on-timeout",
         "live",
         "foreground",
@@ -196,7 +202,7 @@ function parseFlags(argv: string[]): {
     positionals.push(arg);
   }
 
-  return { positionals, flags, passthrough, outputDirs, readDirs, inputFiles, downstreamOutputs };
+  return { positionals, flags, passthrough, outputDirs, readDirs, inputFiles, downstreamOutputs, evidencePaths };
 }
 
 function inferTaskIdFromBrief(briefPath: string): string {
@@ -441,6 +447,7 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
         .run(tree.hash, writer ? reviewBase(attempt.worktree) : null, attemptId);
       if (!ready.changes) return 1;
     }
+    db.checkEvidence(attemptId, "start");
 
     let resumeSessionId: string | undefined;
     let forkSessionId: string | undefined;
@@ -494,6 +501,7 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
     const end = attempt.live_read ? null : captureTree(attempt.worktree, !!attempt.review_round);
     const inputs = end?.git && (writer || attempt.review_round) ? ignoredInputs(attempt.worktree, end.submodules) : {};
     if (attempt.review_round && end) db.checkReviewCandidate(attempt, end, inputs);
+    db.checkEvidence(attemptId, "end");
     const finalized = db.finalizeAttempt({
       attemptId: attempt.attempt_id,
       exitCode: res.exitCode,
@@ -553,12 +561,14 @@ function launchAttempt(opts: {
   briefPath: string;
   briefSha256?: string;
   inputFiles?: string[];
+  evidencePaths?: string[];
+  recover?: boolean;
   resumeFrom?: string;
   forkFrom?: string;
   important?: boolean;
   reviewRound?: string;
   liveRead?: boolean;
-}): AttemptRecord {
+}): AttemptRecord & { recovered?: true } {
   const realWorktree = resolveWorktree(opts.worktree);
   const projectSlug = computeProjectSlug(realWorktree);
   const artifacts = deriveArtifactPaths(opts.briefPath);
@@ -573,7 +583,10 @@ function launchAttempt(opts: {
     throw new ArbGuardError("MISSING_BRIEF", `brief file missing or empty: ${artifacts.briefPath}`);
   }
 
+  const attemptId = generateId("att");
   const attempt = opts.db.createAttempt({
+    attemptId,
+    recover: opts.recover,
     taskId: opts.taskId,
     projectSlug,
     worktree: realWorktree,
@@ -587,6 +600,7 @@ function launchAttempt(opts: {
     briefPath: artifacts.briefPath,
     briefSha256: opts.briefSha256,
     inputFiles: opts.inputFiles,
+    evidencePaths: opts.evidencePaths,
     resultPath: artifacts.resultPath,
     replyPath: artifacts.replyPath,
     liveRead: opts.liveRead,
@@ -594,6 +608,7 @@ function launchAttempt(opts: {
     runDir: fs.realpathSync(opts.worktree),
     reviewRound: opts.reviewRound,
   });
+  if (attempt.attempt_id !== attemptId) return { ...attempt, recovered: true };
 
   // Remove any previous run's .reply.md so its existence means THIS run produced a reply
   try {
@@ -666,7 +681,11 @@ async function waitForAttempts(opts: {
 
       if (!stillRunning) {
         if (opts.asJson) {
-          process.stdout.write(`${JSON.stringify({ attempts: refreshed }, null, 2)}\n`);
+          const attempts = refreshed.map(row => {
+            const evidence = db.evidenceFor(row.attempt_id);
+            return evidence.length ? { ...row, evidence } : row;
+          });
+          process.stdout.write(`${JSON.stringify({ attempts }, null, 2)}\n`);
         } else {
           for (const rec of refreshed) {
             process.stdout.write(
@@ -674,9 +693,10 @@ async function waitForAttempts(opts: {
             );
             if (rec.error_message) {
               process.stderr.write(`[arb] error (${rec.attempt_id}): ${rec.error_message}\n`);
-            } else if (fs.existsSync(rec.reply_path)) {
-              const reply = fs.readFileSync(rec.reply_path, "utf8").trim();
-              process.stdout.write(`${reply}\n`);
+            } else if (rec.status === "completed") {
+              const backup = db.rawReplyBackupPath(rec.attempt_id);
+              const file = fs.existsSync(backup) ? backup : rec.reply_path;
+              if (fs.existsSync(file)) process.stdout.write(fs.readFileSync(file, "utf8").trim() + "\n");
             }
           }
         }
@@ -709,11 +729,13 @@ async function cmdRun(
   flags: Record<string, string | boolean>,
   ctx: CliContext,
   inputFiles: string[],
+  evidencePaths: string[],
 ): Promise<number> {
   const cfg = loadConfig();
-  const briefArg = (typeof flags.brief === "string" ? flags.brief : positionals[0]) || "";
-  if (!briefArg) {
-    throw new Error("usage: arb run --role <role> --brief <file.md> [--task <id>] [-C <dir>]");
+  const briefFile = (typeof flags.brief === "string" ? flags.brief : positionals[0]) || "";
+  const submit = typeof flags.submit === "string" ? flags.submit : "";
+  if (Boolean(briefFile) === Boolean(submit)) {
+    throw new Error("supply one of --brief <file.md> or --submit <name.md> with the brief on stdin");
   }
 
   const defaultRole = flags.write ? "implement" : "explore";
@@ -795,12 +817,23 @@ async function cmdRun(
   const validatedRoute = validateRoleRoute(roleName, candidateRoute);
 
   const worktree = fs.realpathSync(typeof flags.C === "string" ? flags.C : process.cwd());
+  let briefArg = briefFile;
+  if (submit) {
+    const project = projectPaths(worktree);
+    const root = fs.realpathSync(getArbPaths().briefsRoot);
+    const directory = path.join(root, project.projectSlug);
+    if (containsPath(project.worktree, directory) || (fs.existsSync(directory) && fs.lstatSync(directory).isSymbolicLink())) {
+      throw new ArbGuardError("INVALID_BRIEFS_DIR", "submit briefs to a controller directory outside the target worktree");
+    }
+    if (process.stdin.isTTY) throw new Error("--submit requires a brief on stdin");
+    briefArg = publishBrief(directory, submit, fs.readFileSync(0));
+  }
   const taskId = typeof flags.task === "string" ? flags.task : inferTaskIdFromBrief(briefArg);
   const resumeFrom = typeof flags.resume === "string" ? flags.resume : undefined;
   const forkFrom = typeof flags.fork === "string" ? flags.fork : undefined;
 
   const db = new ArbDatabase();
-  let launched: AttemptRecord;
+  let launched: ReturnType<typeof launchAttempt>;
   try {
     launched = launchAttempt({
       db,
@@ -812,6 +845,8 @@ async function cmdRun(
       liveRead: Boolean(flags.live),
       briefPath: briefArg,
       inputFiles,
+      evidencePaths: evidencePaths.map(file => path.resolve(worktree, file)),
+      recover: Boolean(flags.recover || submit),
       resumeFrom,
       forkFrom,
       important: Boolean(flags.important),
@@ -825,7 +860,7 @@ async function cmdRun(
       process.stdout.write(`${JSON.stringify(launched, null, 2)}\n`);
     } else {
       process.stdout.write(
-        `[arb] detached attempt-id: ${launched.attempt_id} pid=${launched.pid ?? "?"} result=${launched.result_path}\n`,
+        `[arb] ${launched.recovered ? "recovered" : "detached"} attempt-id: ${launched.attempt_id} status=${launched.status} pid=${launched.pid ?? "?"} result=${launched.result_path}\n`,
       );
     }
     return 0;
@@ -833,7 +868,7 @@ async function cmdRun(
 
   if (!flags.json) {
     process.stdout.write(
-      `[arb] launched attempt-id: ${launched.attempt_id} (pid=${launched.pid ?? "?"}) -> watching...\n`,
+      `[arb] ${launched.recovered ? "recovered" : "launched"} attempt-id: ${launched.attempt_id} (pid=${launched.pid ?? "?"}) -> watching...\n`,
     );
   }
 
@@ -1113,17 +1148,24 @@ async function cmdReview(
   }
 }
 
+function projectPaths(directory: string) {
+  const worktree = resolveWorktree(directory);
+  const projectSlug = computeProjectSlug(worktree);
+  const briefsDir = path.join(getArbPaths().briefsRoot, projectSlug);
+  return { worktree, projectSlug, briefsDir };
+}
+
 function cmdStatus(flags: Record<string, string | boolean>): number {
   const db = new ArbDatabase();
   try {
-    db.refreshStaleRunningStates();
-    const projectSlug = flags.all
-      ? undefined
-      : computeProjectSlug(resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd()));
+    const worktree = flags.all ? undefined : resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+    db.refreshStaleRunningStates(worktree);
+    const projectSlug = worktree && computeProjectSlug(worktree);
     const taskId = typeof flags.task === "string" ? flags.task : undefined;
 
     const attempts = db.listAttempts({ projectSlug, taskId, limit: 30 });
-    const locks = db.db.query("SELECT * FROM worktree_locks").all();
+    const allLocks = db.db.query("SELECT * FROM worktree_locks").all() as {worktree: string}[];
+    const locks = worktree ? allLocks.filter(lock => overlappingTrees(lock.worktree, worktree)) : allLocks;
 
     if (flags.json) {
       process.stdout.write(`${JSON.stringify({ projectSlug, attempts, locks }, null, 2)}\n`);
@@ -1481,7 +1523,7 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
     }
     if (argv[0] === "_gate-command") return await superviseGate(argv[1]!, argv.slice(2));
 
-    const { positionals, flags, passthrough, outputDirs, readDirs, inputFiles, downstreamOutputs } = parseFlags(argv);
+    const { positionals, flags, passthrough, outputDirs, readDirs, inputFiles, downstreamOutputs, evidencePaths } = parseFlags(argv);
     if (flags["no-color"]) {
       process.env.ARB_NO_COLOR = "1";
     } else if (flags.color) {
@@ -1495,6 +1537,7 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
     const sub = positionals[0] || "config";
     const rest = positionals.slice(1);
     if (sub !== "run" && inputFiles.length) throw new Error("--input-file applies to arb run");
+    if (sub !== "run" && (flags.submit || flags.recover || evidencePaths.length)) throw new Error("--submit, --recover and --evidence apply to arb run");
     if (sub !== "gate" && downstreamOutputs.length) throw new Error("--downstream-output applies to arb gate");
     if (sub === "run" || sub === "review" || sub === "wait") {
       timeoutSeconds(flags.timeout);
@@ -1504,6 +1547,12 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
     switch (sub) {
       case "config":
         return cmdConfig(Boolean(flags.json));
+      case "project": {
+        if (rest.length) throw new Error("usage: arb project [-C <dir>] [--json]");
+        const project = projectPaths(typeof flags.C === "string" ? flags.C : process.cwd());
+        process.stdout.write((flags.json ? JSON.stringify(project) : project.briefsDir) + "\n");
+        return 0;
+      }
       case "quota":
         return cmdQuota(flags);
       case "hook":
@@ -1515,7 +1564,7 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
       case "host":
         return await cmdHost(rest, flags, passthrough);
       case "run":
-        return await cmdRun(rest, flags, ctx, inputFiles);
+        return await cmdRun(rest, flags, ctx, inputFiles, evidencePaths);
       case "review":
         return await cmdReview(rest, flags, ctx);
       case "cancel": {

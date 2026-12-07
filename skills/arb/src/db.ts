@@ -18,10 +18,16 @@ import { computeProjectSlug, computeTreeHash, containsPath, overlappingTrees, re
 import type { EngineRunResult } from "./engines/types.ts";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { captureTree, type CandidateTree } from "./tree.ts";
-import { candidateDirectories, declaredDigest, digestInputs, fileChanges, gateViewHash, ignoredInputs, revisionFiles, type FileMap, type FileDelta } from "./inputs.ts";
+import { candidateDirectories, declaredDigest, digestInputs, evidenceFingerprint, fileChanges, gateViewHash, ignoredInputs, revisionFiles, type FileMap, type FileDelta } from "./inputs.ts";
 import { contributingFamilies, type WriterHistory } from "./provenance.ts";
 
 export type AttemptStatus = "running" | "completed" | "failed" | "unknown" | "cancelled";
+
+export interface AttemptEvidence {
+  path: string;
+  start_fingerprint: string | null;
+  end_fingerprint: string | null;
+}
 
 export interface AttemptRecord {
   attempt_id: string;
@@ -487,6 +493,14 @@ export class ArbDatabase {
       CREATE TABLE IF NOT EXISTS review_contracts (review_round TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
       PRAGMA user_version=7;
     `);
+    if (version.user_version < 8) this.db.exec(`
+      CREATE TABLE IF NOT EXISTS attempt_evidence (
+        attempt_id TEXT NOT NULL, path TEXT NOT NULL, start_fingerprint TEXT, end_fingerprint TEXT,
+        PRIMARY KEY (attempt_id, path)
+      );
+      CREATE INDEX IF NOT EXISTS idx_attempts_brief ON attempts(brief_path);
+      PRAGMA user_version=8;
+    `);
   }
 
   rootWriter(project: string, task: string): AttemptRecord | null {
@@ -671,6 +685,48 @@ export class ArbDatabase {
     );
   }
 
+  evidenceFor(attemptId: string): AttemptEvidence[] {
+    return this.db.query(`SELECT path, start_fingerprint, end_fingerprint FROM attempt_evidence
+      WHERE attempt_id=? ORDER BY path`).all(attemptId) as AttemptEvidence[];
+  }
+
+  private recordedDispatch(project: string, task: string, worktree: string, brief: string): AttemptRecord | null {
+    const key = canonicalBriefPath(brief);
+    const candidates = this.db.query(`SELECT attempt_id, brief_path, task_id, worktree FROM attempts WHERE
+      (project_slug=? AND task_id=?) OR brief_path IN (?, ?) ORDER BY rowid DESC`).all(project, task, brief, key) as
+      Pick<AttemptRecord, "attempt_id" | "brief_path" | "task_id" | "worktree">[];
+    const matches = candidates.filter(row => canonicalBriefPath(row.brief_path) === key);
+    const local = matches.filter(row => row.worktree === worktree && row.task_id === task);
+    if (local.length > 1) {
+      throw new ArbGuardError("AMBIGUOUS_DISPATCH", "use arb wait with the intended attempt ID: " +
+        local.map(row => row.attempt_id).join(", "));
+    }
+    if (local.length) return this.getAttempt(local[0]!.attempt_id);
+    const other = matches[0];
+    if (other && other.worktree !== worktree) {
+      throw new ArbGuardError("DISPATCH_WORKTREE_MISMATCH", `attempt ${other.attempt_id} belongs to ${other.worktree}; use its original -C directory`);
+    }
+    if (other) throw new ArbGuardError("DISPATCH_MISMATCH", `brief already used by task ${other.task_id}; use a fresh filename`);
+    return null;
+  }
+
+  checkEvidence(attemptId: string, phase: "start" | "end"): void {
+    for (const evidence of this.evidenceFor(attemptId)) {
+      let fingerprint: string;
+      try {
+        fingerprint = evidenceFingerprint(evidence.path);
+      } catch (error) {
+        const code = phase === "start" ? "EVIDENCE_UNAVAILABLE" : "EVIDENCE_CHANGED";
+        throw new ArbGuardError(code, `${evidence.path}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      this.db.query(`UPDATE attempt_evidence SET ${phase}_fingerprint=? WHERE attempt_id=? AND path=?`)
+        .run(fingerprint, attemptId, evidence.path);
+      if (phase === "end" && evidence.start_fingerprint !== fingerprint) {
+        throw new ArbGuardError("EVIDENCE_CHANGED", evidence.path);
+      }
+    }
+  }
+
   listAttempts(filters?: { projectSlug?: string; taskId?: string; limit?: number }): AttemptRecord[] {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
@@ -776,6 +832,7 @@ export class ArbDatabase {
 
   createAttempt(opts: {
     attemptId?: string;
+    recover?: boolean;
     taskId: string;
     projectSlug: string;
     worktree: string;
@@ -789,6 +846,7 @@ export class ArbDatabase {
     briefPath: string;
     briefSha256?: string;
     inputFiles?: string[];
+    evidencePaths?: string[];
     resultPath: string;
     replyPath: string;
     startTreeHash?: string;
@@ -800,12 +858,47 @@ export class ArbDatabase {
     if (opts.liveRead && (opts.permissionMode !== "read-only" || !["explore", "audit"].includes(opts.role))) {
       throw new ArbGuardError("INVALID_LIVE_READ", "--live is available for read-only explore and audit only");
     }
+    const evidencePaths = [...new Set(opts.evidencePaths ?? [])].sort();
+    const writer = opts.permissionMode === "workspace-write";
+    const reviewer = isAcceptanceReview(opts.role);
+    if (evidencePaths.length && (writer || reviewer)) {
+      throw new ArbGuardError("INVALID_EVIDENCE_SCOPE", "--evidence requires an advisory read-only task");
+    }
     const attachments = (opts.inputFiles ?? []).map(file => {
       const name = fs.realpathSync(file);
       if (!fs.statSync(name).isFile()) throw new Error("expected a text input file: " + file);
       return Buffer.concat([Buffer.from("\n\n## Host-supplied input " + JSON.stringify(name) + "\n\n"), fs.readFileSync(name)]);
     });
     const tx = this.db.transaction(() => {
+      const dispatch = fs.readFileSync(opts.briefPath);
+      const contract = writer ? this.currentContract(opts.projectSlug, opts.taskId) : null;
+      const parts = [dispatch, ...attachments];
+      if (evidencePaths.length) {
+        parts.push(Buffer.from("\n\n## Declared evidence for this analysis\n" + JSON.stringify(evidencePaths) + "\n"));
+      }
+      if (contract && crypto.createHash("sha256").update(dispatch).digest("hex") !== contract.sha256) {
+        parts.push(Buffer.from(contractAppendix(contract.text)));
+      }
+      const content = Buffer.concat(parts);
+      const briefSha256 = crypto.createHash("sha256").update(content).digest("hex");
+      if (opts.recover) {
+        const previous = this.recordedDispatch(opts.projectSlug, opts.taskId, opts.worktree, opts.briefPath);
+        if (previous) {
+          const savedPaths = this.evidenceFor(previous.attempt_id).map(row => row.path).sort();
+          if (previous.brief_sha256 !== briefSha256 || previous.role !== opts.role ||
+              (previous.run_dir ?? previous.worktree) !== (opts.runDir ?? opts.worktree) ||
+              previous.engine !== opts.engine || previous.requested_model !== opts.requestedModel ||
+              previous.requested_effort !== opts.requestedEffort || previous.permission_mode !== opts.permissionMode ||
+              previous.resume_from !== (opts.resumeFrom ?? null) || previous.fork_from !== (opts.forkFrom ?? null) ||
+              Boolean(previous.live_read) !== Boolean(opts.liveRead) ||
+              JSON.stringify(savedPaths) !== JSON.stringify(evidencePaths) ||
+              (opts.important && !this.getTask(opts.projectSlug, opts.taskId)?.important)) {
+            throw new ArbGuardError("DISPATCH_MISMATCH", `use arb wait ${previous.attempt_id} for the original request or give the new request a fresh brief path`);
+          }
+          this.refreshStaleRunningStates(opts.worktree);
+          return this.getAttempt(previous.attempt_id)!;
+        }
+      }
       this.assertCanStartAttempt({
         runDir: opts.runDir,
         liveRead: opts.liveRead,
@@ -834,8 +927,6 @@ export class ArbDatabase {
       const attemptId = opts.attemptId || generateId("att");
       const now = new Date().toISOString();
       const family = classifyModelFamily(opts.requestedModel);
-      const writer = opts.permissionMode === "workspace-write";
-      const reviewer = isAcceptanceReview(opts.role);
       if (reviewer && (opts.resumeFrom || opts.forkFrom)) {
         throw new ArbGuardError("REVIEW_REQUIRES_FRESH_SESSION", "adjudication reviews start a new engine session");
       }
@@ -848,14 +939,6 @@ export class ArbDatabase {
       }
       let round: string | null = null;
       if (reviewer && attachments.length) throw new ArbGuardError("REVIEW_BRIEF_MISMATCH", "attach review inputs when generating the registered brief");
-      const dispatch = fs.readFileSync(opts.briefPath);
-      const contract = writer ? this.currentContract(opts.projectSlug,opts.taskId) : null;
-      const parts = [dispatch, ...attachments];
-      if (contract && crypto.createHash("sha256").update(dispatch).digest("hex") !== contract.sha256) {
-        parts.push(Buffer.from(contractAppendix(contract.text)));
-      }
-      const content = Buffer.concat(parts);
-      const briefSha256 = crypto.createHash("sha256").update(content).digest("hex");
       if (reviewer) {
         round = opts.reviewRound ?? task.review_round;
         if (!round) {
@@ -884,6 +967,9 @@ export class ArbDatabase {
         }
       }
       this.db.query("INSERT INTO attempt_inputs VALUES (?,?)").run(attemptId, content);
+      for (const file of evidencePaths) {
+        this.db.query("INSERT INTO attempt_evidence (attempt_id, path) VALUES (?, ?)").run(attemptId, file);
+      }
       if (writer || reviewer) {
         this.db.query(`UPDATE tasks SET review_round=?, status=CASE
           WHEN status='accepted' OR (status='rejected' AND ?) THEN 'open' ELSE status END
@@ -1122,6 +1208,16 @@ export class ArbDatabase {
       finalStatus = "failed";
       finalExitCode = 5;
       finalError = `TREE_HASH_DRIFT: worktree changed during read-only attempt (${row.start_tree_hash} -> ${opts.endTreeHash})`;
+    }
+
+    if (finalStatus === "completed") {
+      const unchecked = this.evidenceFor(row.attempt_id).find(input =>
+        !input.start_fingerprint || input.start_fingerprint !== input.end_fingerprint);
+      if (unchecked) {
+        finalStatus = "failed";
+        finalExitCode = 1;
+        finalError = "EVIDENCE_UNVERIFIED: " + unchecked.path;
+      }
     }
 
     if (finalStatus === "completed") {

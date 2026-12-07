@@ -47,6 +47,11 @@ export function fileChanges(before: FileMap, after: FileMap): FileDelta[] {
 
 const readBuffer = Buffer.allocUnsafe(64 * 1024);
 
+function digestFileDescriptor(fd: number, hash = crypto.createHash("sha256")): Buffer {
+  for (let count; (count = fs.readSync(fd, readBuffer)) > 0;) hash.update(readBuffer.subarray(0, count));
+  return hash.digest();
+}
+
 function fileDigest(file: string): string {
   const st = fs.lstatSync(file);
   if (st.isSymbolicLink()) return "link:" + fs.readlinkSync(file);
@@ -54,10 +59,38 @@ function fileDigest(file: string): string {
   const hash = crypto.createHash("sha256").update("file:" + (st.mode & 0o111) + "\0");
   const fd = fs.openSync(file, "r");
   try {
-    for (let count; (count = fs.readSync(fd, readBuffer)) > 0;) hash.update(readBuffer.subarray(0, count));
+    return digestFileDescriptor(fd, hash).toString("hex");
   } finally {
     fs.closeSync(fd);
   }
+}
+
+// The read-only worktree hash excludes ignored files. Bind only the evidence the
+// host named, including entries created or removed under a selected directory.
+export function evidenceFingerprint(root: string): string {
+  const hash = crypto.createHash("sha256");
+  const version = (st: fs.BigIntStats) =>
+    [st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].join(":");
+  function visit(file: string): void {
+    const before = fs.lstatSync(file, { bigint: true });
+    const stamp = version(before);
+    hash.update(JSON.stringify([path.relative(root, file), stamp]) + "\n");
+    if (before.isDirectory()) {
+      for (const entry of fs.readdirSync(file).sort()) visit(path.join(file, entry));
+    } else if (before.isFile()) {
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        if (version(fs.fstatSync(fd, { bigint: true })) !== stamp) throw new Error("file replaced: " + file);
+        hash.update(digestFileDescriptor(fd));
+      } finally {
+        fs.closeSync(fd);
+      }
+    } else {
+      throw new Error("select a regular file or directory for evidence: " + file);
+    }
+    if (version(fs.lstatSync(file, { bigint: true })) !== stamp) throw new Error("changed while reading: " + file);
+  }
+  visit(root);
   return hash.digest("hex");
 }
 

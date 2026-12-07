@@ -13,6 +13,31 @@ export function canonicalBriefPath(filePath: string): string {
   return fs.existsSync(abs) ? fs.realpathSync(abs) : abs;
 }
 
+export function publishBrief(directory: string, name: string, contents: Buffer): string {
+  if (name !== path.basename(name) || !name.endsWith(".md") || name === ".md") {
+    throw new Error("--submit requires a Markdown filename in the project briefs directory");
+  }
+  if (!contents.toString("utf8").trim()) throw new Error("--submit requires a nonempty brief on stdin");
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const file = path.join(directory, name);
+  const staging = path.join(directory, "." + crypto.randomUUID() + ".tmp");
+  try {
+    fs.writeFileSync(staging, contents, { flag: "wx", mode: 0o600 });
+    try {
+      // Publish all bytes at once; concurrent retries cannot overwrite a brief.
+      fs.linkSync(staging, file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (!fs.lstatSync(file).isFile() || !fs.readFileSync(file).equals(contents)) {
+        throw new Error("DISPATCH_MISMATCH: use a fresh brief filename for changed content: " + file);
+      }
+    }
+  } finally {
+    fs.rmSync(staging, { force: true });
+  }
+  return file;
+}
+
 export const verdictInstruction = "End with exactly one plain line beginning ARB-VERDICT: followed by one of ACCEPT, ACCEPT-WITH-FIXES, or REJECT. Put explanations on separate lines.";
 
 export function isAcceptanceReview(role: string): boolean {
