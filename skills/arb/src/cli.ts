@@ -103,7 +103,7 @@ ${h("Usage:")}
   ${c("arb status")} [--task <id>] [-C <dir>] [--all] [--json]
   ${c("arb reconcile")} [-C <dir>] [--all] [--abandon-dead] [--json]
 
-  ${c("arb gate")} --task <id> [-C <dir>] [--required] [--timeout <sec>] [--read-dir <dependency>]... [--output-dir <ignored-dir>]... [--downstream-output <ignored-dir>]... [--report-dir <dir>] [--expect-reports <N>] -- <command...>
+  ${c("arb gate")} --task <id> [-C <dir>] [--required | --replace-required] [--timeout <sec>] [--read-dir <dependency>]... [--output-dir <ignored-dir>]... [--downstream-output <ignored-dir>]... [--report-dir <dir>] [--expect-reports <N>] -- <command...>
   ${c("arb accept")} --task <id> [-C <dir>] [--important] [--json]
   ${c("arb reject")} --task <id> [-C <dir>] --subsystem <name> --kind <kind> --note <text> [--decision-id <id>]
   ${c("arb resolve-review")} <dissenting-attempt-id> --note <host-ruling> [--task <id>] [-C <dir>]
@@ -174,6 +174,7 @@ function parseFlags(argv: string[]): {
         "foreground",
         "important",
         "required",
+        "replace-required",
         "three-way",
         "codex",
         "fallback-codex",
@@ -1154,7 +1155,8 @@ async function cmdGate(flags: Record<string, string | boolean>, passthrough: str
       readDirs,
       downstreamOutputs,
       timeoutSec: flags.timeout === undefined ? undefined : timeoutSeconds(flags.timeout),
-      required: Boolean(flags.required),
+      required: Boolean(flags.required || flags["replace-required"]),
+      replaceRequired: Boolean(flags["replace-required"]),
     });
 
     if (flags.json) {
@@ -1442,9 +1444,15 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
 
     const sub = positionals[0] || "config";
     const rest = positionals.slice(1);
+    if (flags.required !== undefined && flags.required !== true) throw new Error("--required does not take a value");
+    if (flags["replace-required"] !== undefined && flags["replace-required"] !== true) {
+      throw new Error("--replace-required does not take a value");
+    }
     if (sub !== "run" && inputFiles.length) throw new Error("--input-file applies to arb run");
     if (sub !== "run" && (flags.submit || flags.recover || evidencePaths.length)) throw new Error("--submit, --recover and --evidence apply to arb run");
-    if (sub !== "gate" && downstreamOutputs.length) throw new Error("--downstream-output applies to arb gate");
+    if (sub !== "gate" && (downstreamOutputs.length || flags.required || flags["replace-required"])) {
+      throw new Error("--required, --replace-required and --downstream-output apply to arb gate");
+    }
     if (sub === "run" || sub === "review" || sub === "wait") {
       timeoutSeconds(flags.timeout);
       if (flags.detach && flags["kill-on-timeout"]) throw new Error("--kill-on-timeout requires a foreground wait");

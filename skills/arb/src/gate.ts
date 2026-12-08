@@ -44,6 +44,7 @@ export async function runHostGate(opts: {
   downstreamOutputs?: string[];
   timeoutSec?: number;
   required?: boolean;
+  replaceRequired?: boolean;
 }): Promise<{ gate: GateRecord; summaryLines: string[] }> {
   if (opts.commandArgs.length === 0) {
     throw new ArbGuardError("INVALID_GATE_CMD", "arb gate requires a command after '--'");
@@ -72,7 +73,8 @@ export async function runHostGate(opts: {
     opts.db.recordGateStart({
       gateId, taskId: opts.taskId, projectSlug, worktree: realWorktree,
       command: JSON.stringify(opts.commandArgs), logPath, startedAtMs: Date.now(),
-      required: opts.required,
+      required: opts.required || opts.replaceRequired,
+      replaceRequired: opts.replaceRequired,
       policy,
     });
   }).immediate();

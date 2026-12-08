@@ -106,6 +106,8 @@ export interface GateRecord {
   worktree: string;
   command: string;
   policy: string | null;
+  is_required: number;
+  replace_required: number;
   tree_hash: string;
   start_tree_hash: string | null;
   write_attempt_id: string | null;
@@ -244,13 +246,15 @@ function hasTurnIdentity(row: AttemptRecord): boolean {
     (Array.isArray(labels) && labels.every(matches)));
 }
 
-// Older controllers registered these options before checking the host platform.
-// Only their pre-launch refusals are ineligible to establish a required policy.
-const requiredGatePolicies = `SELECT DISTINCT policy FROM gates g
-  WHERE g.project_slug=?1 AND g.task_id=?2 AND g.is_required=1 AND NOT (
-    g.status='failed' AND COALESCE(g.error_message,'') IN (
-      '--read-dir requires the macOS gate sandbox', '--downstream-output requires the macOS gate sandbox')
-    AND NOT EXISTS (SELECT 1 FROM gate_inputs i WHERE i.gate_id=g.gate_id))`;
+// A required policy solidifies only after passing. A passing --replace-required
+// gate supersedes earlier required policies while allowing later --required stages.
+const requiredGateCutoff = `COALESCE((
+  SELECT MAX(r.rowid) FROM gates r
+  WHERE r.project_slug=?1 AND r.task_id=?2 AND r.replace_required=1 AND r.status='passed'
+), 0)`;
+const requiredGatePolicies = `SELECT DISTINCT g.policy FROM gates g
+  WHERE g.project_slug=?1 AND g.task_id=?2 AND g.is_required=1 AND g.status='passed'
+    AND g.policy IS NOT NULL AND g.rowid >= ${requiredGateCutoff}`;
 
 function effortMeets(actual: string, minimum: string | null): boolean {
   const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -502,6 +506,15 @@ export class ArbDatabase {
       CREATE INDEX IF NOT EXISTS idx_attempts_brief ON attempts(brief_path);
       PRAGMA user_version=8;
     `);
+    if (version.user_version < 9) {
+      const gateCols = new Set(
+        (this.db.query("PRAGMA table_info(gates)").all() as { name: string }[]).map((c) => c.name),
+      );
+      if (!gateCols.has("replace_required")) {
+        this.db.exec("ALTER TABLE gates ADD COLUMN replace_required INTEGER NOT NULL DEFAULT 0;");
+      }
+      this.db.exec("PRAGMA user_version=9;");
+    }
   }
 
   rootWriter(project: string, task: string): AttemptRecord | null {
@@ -1441,6 +1454,7 @@ export class ArbDatabase {
     command: string;
     policy: string;
     required?: boolean;
+    replaceRequired?: boolean;
     logPath: string;
     startedAtMs: number;
   }): void {
@@ -1452,8 +1466,8 @@ export class ArbDatabase {
       .query(
         `INSERT INTO gates (
           gate_id, task_id, project_slug, worktree, command, tree_hash, log_path,
-          status, exit_code, fresh_reports, stale_reports, error_message, started_at_ms, finished_at_ms, start_tree_hash, write_attempt_id, policy, is_required
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, 0, 0, NULL, ?, NULL, ?, ?, ?, ?)`,
+          status, exit_code, fresh_reports, stale_reports, error_message, started_at_ms, finished_at_ms, start_tree_hash, write_attempt_id, policy, is_required, replace_required
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, 0, 0, NULL, ?, NULL, ?, ?, ?, ?, ?)`,
       )
       .run(
         opts.gateId,
@@ -1467,7 +1481,8 @@ export class ArbDatabase {
         null,
         task.latest_write_attempt_id,
         opts.policy,
-        opts.required ? 1 : 0,
+        opts.required || opts.replaceRequired ? 1 : 0,
+        opts.replaceRequired ? 1 : 0,
       );
   }
 
@@ -1630,10 +1645,16 @@ export class ArbDatabase {
     if (!task.latest_write_attempt_id || process.platform !== "darwin") return [];
     // Registration order is stable across retries. Consumers can see producer
     // outputs. A producer cannot read a later stage's private files on a retry.
-    const rows = this.db.query(`WITH stages AS (
-      SELECT policy,MIN(rowid) AS first_run FROM gates WHERE project_slug=?1 AND task_id=?2 GROUP BY policy
-    ) SELECT DISTINCT g.policy=?3 AS own, i.outputs FROM gates g JOIN gate_inputs i USING(gate_id) JOIN stages s ON s.policy=g.policy
-      WHERE g.project_slug=?1 AND g.task_id=?2 AND g.write_attempt_id=?4
+    const rows = this.db.query(`WITH cutoff(id) AS (
+      SELECT COALESCE(
+        (SELECT g.rowid FROM gates g WHERE g.project_slug=?1 AND g.task_id=?2 AND g.status='running' AND g.replace_required=1 ORDER BY g.rowid DESC LIMIT 1),
+        (${requiredGateCutoff})
+      )
+    ), stages AS (
+      SELECT policy,MIN(rowid) AS first_run FROM gates, cutoff
+      WHERE project_slug=?1 AND task_id=?2 AND rowid>=cutoff.id GROUP BY policy
+    ) SELECT DISTINCT g.policy=?3 AS own, i.outputs FROM gates g JOIN gate_inputs i USING(gate_id) JOIN stages s ON s.policy=g.policy, cutoff
+      WHERE g.project_slug=?1 AND g.task_id=?2 AND g.write_attempt_id=?4 AND g.rowid>=cutoff.id
       AND s.first_run>=(SELECT first_run FROM stages WHERE policy=?3)`)
       .all(task.project_slug, task.task_id, policy, task.latest_write_attempt_id) as {own:number; outputs:string}[];
     const owned = rows.filter(row => row.own).flatMap(row => JSON.parse(row.outputs) as string[]);
@@ -1730,12 +1751,30 @@ export class ArbDatabase {
         gate.write_attempt_id !== writer.attempt_id) {
       throw new ArbGuardError("MISSING_FRESH_GATE", "latest host gate must pass on this implementation and tree");
     }
-    const pending = this.db.query(`SELECT 1 FROM (${requiredGatePolicies}) r
+    const pending = this.db.query(`SELECT r.policy, (
+        SELECT g2.command FROM gates g2
+        WHERE g2.project_slug=?1 AND g2.task_id=?2 AND g2.policy=r.policy
+        ORDER BY g2.rowid DESC LIMIT 1
+      ) AS command
+      FROM (${requiredGatePolicies}) r
       WHERE NOT EXISTS (SELECT 1 FROM gates g WHERE g.rowid=(
         SELECT MAX(rowid) FROM gates WHERE project_slug=?1 AND task_id=?2 AND policy=r.policy AND write_attempt_id=?3)
-        AND g.status='passed' AND g.tree_hash=?4 AND g.start_tree_hash=?4) LIMIT 1`)
-      .get(...key, writer.attempt_id, currentTree);
-    if (pending) throw new ArbGuardError("MISSING_FRESH_GATE", "a host-required check has not passed for this candidate");
+        AND g.status='passed' AND g.tree_hash=?4 AND g.start_tree_hash=?4)
+      ORDER BY (SELECT MIN(g3.rowid) FROM gates g3 WHERE g3.project_slug=?1 AND g3.task_id=?2 AND g3.policy=r.policy AND g3.rowid>=${requiredGateCutoff})
+      LIMIT 1`)
+      .get(...key, writer.attempt_id, currentTree) as { policy: string; command: string } | null;
+    if (pending) {
+      throw new ArbGuardError(
+        "MISSING_FRESH_GATE",
+        `a host-required check has not passed for this candidate: ${pending.command} (rerun it, or pass --replace-required on a passing replacement gate)`,
+      );
+    }
+    const unsolidifiedRequired = !this.db.query(`SELECT 1 FROM (${requiredGatePolicies}) LIMIT 1`).get(...key) &&
+      this.db.query(`SELECT 1 FROM gates g JOIN gate_inputs i USING(gate_id)
+        WHERE g.project_slug=?1 AND g.task_id=?2 AND g.is_required=1 LIMIT 1`).get(...key);
+    if (unsolidifiedRequired) {
+      throw new ArbGuardError("MISSING_FRESH_GATE", "a host-required check has not passed for this candidate");
+    }
     this.db.query("UPDATE tasks SET status='accepted', important=MAX(important,?), updated_at=? WHERE project_slug=? AND task_id=?")
       .run(opts.important ? 1 : 0, new Date().toISOString(), ...key);
     return { treeHash: currentTree, coldReviewId: cold.attempt_id, crossReviewId: cross.attempt_id, hostRulings: rulings,

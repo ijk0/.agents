@@ -40,6 +40,9 @@ function arbEnvironment(extraEnv?: Record<string, string>) {
     ARB_HOME: arbHome,
     CODEX_HOME: path.join(tempRoot, "codex"),
     NO_COLOR: "",
+    ANTIGRAVITY_CONVERSATION_ID: "",
+    ANTIGRAVITY_AGENT: "",
+    ANTIGRAVITY_LS_ADDRESS: "",
     ARB_CODEX_BIN: path.join(mockBinDir, "mock-codex"),
     ARB_CLAUDE_BIN: path.join(mockBinDir, "mock-claude"),
     ARB_AGY_BIN: path.join(mockBinDir, "mock-agy"),
@@ -676,9 +679,76 @@ describe("arb adjudication and worker lifecycle", () => {
     checked(["gate", ...args, "--required", "--", "/usr/bin/true"]);
     checked(["accept", ...args]);
     expect(runArb(["gate", ...args, "--required", "--", "/usr/bin/false"]).status).toBe(1);
-    checked(["gate", ...args, "--required", "--", "/usr/bin/true"]);
     expect(runArb(["accept", ...args]).stderr).toContain("MISSING_FRESH_GATE");
+    checked(["gate", ...args, "--required", "--", "/usr/bin/true"]);
+    checked(["accept", ...args]);
   }, 12000);
+
+  test("required gates solidify only after passing and --replace-required supersedes prior policies only when passing", () => {
+    const args = taskArgs("required-lifecycle");
+    fs.writeFileSync(path.join(repoDir, ".gitignore"), "build/\nstage2/\n");
+    checked(["run", "--role", "implement", ...args]);
+    checked(["review", ...args]);
+
+    // Setup failures with --required do not solidify into permanent required policies.
+    expect(runArb(["gate", ...args, "--required", "--expect-reports", "2", "--", "/usr/bin/true"]).status).toBe(1);
+    expect(runArb(["gate", ...args, "--required", "--", "/bin/sh", "-c", "exit 69"]).status).toBe(1);
+    expect(runArb(["gate", ...args, "--required", "--", "/usr/bin/false"]).status).toBe(1);
+    // An ordinary gate still cannot bypass an unfulfilled --required attempt before any required gate passes.
+    checked(["gate", ...args, "--", "/usr/bin/true"]);
+    expect(runArb(["accept", ...args]).stderr).toContain("MISSING_FRESH_GATE");
+
+    const checkV1 = ["gate", ...args, "--required", "--output-dir", "build", "--", "/bin/sh", "-c", "test ! -f build/block-v1 && echo v1 > build/v1"];
+    checked(checkV1);
+    checked(["accept", ...args]);
+
+    // On a subsequent fix writer, only the solidified checkV1 is required (none of the 3 setup failures poison accept).
+    const fixBrief = path.join(path.dirname(args[3]!), "required-lifecycle-fix1.md");
+    fs.writeFileSync(fixBrief, "# Fix 1\nVerify solidified required check.");
+    const fixArgs = ["--task", "required-lifecycle", "--brief", fixBrief, "-C", repoDir];
+    checked(["run", "--role", "implement", ...fixArgs]);
+    checked(["review", ...fixArgs]);
+
+    checked(["gate", ...fixArgs, "--", "/usr/bin/true"]);
+    const missingV1 = runArb(["accept", ...fixArgs]);
+    expect(missingV1.status).toBe(1);
+    expect(missingV1.stderr).toContain("MISSING_FRESH_GATE");
+    expect(missingV1.stderr).toContain("test ! -f build/block-v1");
+    expect(missingV1.stderr).toContain("--replace-required");
+
+    // Adding a second passing --required check does not bypass checkV1.
+    const extraCheck = ["gate", ...fixArgs, "--required", "--output-dir", "build", "--", "/bin/sh", "-c", "echo extra > build/extra"];
+    checked(extraCheck);
+    expect(runArb(["accept", ...fixArgs]).stderr).toContain("test ! -f build/block-v1");
+
+    // A failing --replace-required attempt must NOT wipe out previously solidified required policies.
+    expect(runArb(["gate", ...fixArgs, "--replace-required", "--", "/usr/bin/false"]).status).toBe(1);
+    checked(["gate", ...fixArgs, "--", "/usr/bin/true"]);
+    expect(runArb(["accept", ...fixArgs]).stderr).toContain("test ! -f build/block-v1");
+
+    // A passing --replace-required gate supersedes all earlier required policies and starts a clean stage order.
+    const replacementProducer = [
+      "gate", ...fixArgs, "--replace-required", "--output-dir", "build", "--downstream-output", "stage2", "--",
+      "/bin/sh", "-c", "if test -f stage2/consumed; then exit 9; fi; echo v2 >> build/v2",
+    ];
+    checked(replacementProducer);
+    checked(["accept", ...fixArgs]);
+
+    // A later --required stage appended after --replace-required coexists with the replacement producer.
+    const replacementConsumer = [
+      "gate", ...fixArgs, "--required", "--output-dir", "stage2", "--",
+      "/bin/sh", "-c", "cat build/v2 > stage2/consumed",
+    ];
+    checked(replacementConsumer);
+    checked(["gate", ...fixArgs, "--output-dir", "build", "--downstream-output", "stage2", "--",
+      "/bin/sh", "-c", "if test -f stage2/consumed; then exit 9; fi; echo v2 >> build/v2"]);
+    expect(runArb(["accept", ...fixArgs]).stderr).toContain("stage2/consumed");
+    checked(replacementConsumer);
+    checked(["accept", ...fixArgs]);
+
+    expect(runArb(["run", "--role", "explore", "--replace-required", ...args]).stderr).toContain("apply to arb gate");
+    expect(runArb(["gate", ...fixArgs, "--replace-required=false", "--", "/usr/bin/true"]).stderr).toContain("--replace-required does not take a value");
+  }, 25000);
 
   test("quota hooks repair a malformed session index and still warn when the index is unwritable", () => {
     fs.mkdirSync(arbHome, {recursive:true});
@@ -922,7 +992,7 @@ describe("arb adjudication and worker lifecycle", () => {
     checked(["status","--json",...args]);
     const upgraded = new Database(path.join(arbHome,"state.db"),{readonly:true});
     try {
-      expect(upgraded.query("PRAGMA user_version").get()).toEqual({user_version:8});
+      expect(upgraded.query("PRAGMA user_version").get()).toEqual({user_version:9});
       expect(upgraded.query("SELECT status,latest_write_attempt_id,review_round FROM tasks").get()).toEqual(oldTask);
       expect(upgraded.query("SELECT is_required FROM gates").get()).toEqual({is_required:1});
     } finally { upgraded.close(); }
@@ -1889,7 +1959,7 @@ exec /usr/bin/git "$@"
       for (const [table, columns] of Object.entries({
         tasks: ["review_round", "required_reviews"],
         attempts: ["review_round", "run_dir", "launch_pid", "engine_pid", "engine_stamp", "cancel_requested", "live_read", "brief_sha256", "base_rev", "model_evidence"],
-        gates: ["start_tree_hash", "write_attempt_id", "policy", "is_required"],
+        gates: ["start_tree_hash", "write_attempt_id", "policy", "is_required", "replace_required"],
       })) {
         for (const column of columns) legacy.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
       }

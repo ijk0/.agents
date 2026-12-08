@@ -83,7 +83,7 @@ arb status [-C <repo>] [--task <task-id>] [--json]
 arb reconcile [-C <repo>] [--abandon-dead]
 
 # Host build/test gate and deterministic tree_hash acceptance / stop-rule rejection
-arb gate --task <task-id> -C <repo> [--required] [--timeout <seconds>] [--read-dir <dependency>] [--output-dir <ignored-dir>] [--downstream-output <later-dir>] [--report-dir <dir>] [--expect-reports <N>] -- <executable> [args...]
+arb gate --task <task-id> -C <repo> [--required | --replace-required] [--timeout <seconds>] [--read-dir <dependency>] [--output-dir <ignored-dir>] [--downstream-output <later-dir>] [--report-dir <dir>] [--expect-reports <N>] -- <executable> [args...]
 # For a compound command use, for example, -- sh -c 'bun run build && bun test'
 arb accept --task <task-id> -C <repo> [--important]
 arb reject --task <task-id> -C <repo> --subsystem <name> --kind <defect-kind> --note "<summary>" [--decision-id <id>]
@@ -151,7 +151,7 @@ State the question, scope and expected evidence. The worker reads the specified 
 ## 4. Implementation and acceptance
 
 1. **Implement.** Dispatch the implementation brief in the task worktree. Read the writer’s `.reply.md`.
-2. **Verify.** Run `arb review --task <id> --brief <writer-brief> -C <worktree>` once. Both reviewers start fresh and review the full candidate. The same pair covers mixed-author changes, so every writer has a reviewer from another family. Run the project’s relevant tests in parallel with `arb gate --task <id> -C <worktree> -- <test-command>`. Use an ordinary gate while setting up a test command. Mark a stable check `--required` only when it must pass on every later fix. Use `arb gate --help` for report, dependency and build-output options.
+2. **Verify.** Run `arb review --task <id> --brief <writer-brief> -C <worktree>` once. Both reviewers start fresh and review the full candidate. The same pair covers mixed-author changes, so every writer has a reviewer from another family. Run the project’s relevant tests in parallel with `arb gate --task <id> -C <worktree> -- <test-command>`. Use an ordinary gate while setting up a test command. A `--required` check solidifies once it passes and must pass on every later fix; pass `--replace-required` when a passing replacement command supersedes earlier required checks. Use `arb gate --help` for report, dependency and build-output options.
 3. **Decide.** Accept after both reviewers approve and the gate passes on that writer and tree. For a substantive finding, reject, fix and review the changed candidate. For a tool failure on the same candidate, retry only the affected role with its registered brief and effort. Use `arb resolve-review` to record evidence for a disputed finding. A second rejection for the same issue calls for revisiting the failing requirement and its regression test before `arb reset-stop`.
 
 The host owns the gate and acceptance. It can ask a worker for a reproducible command. Use native `invoke_subagent` for an agy-hosted cross review as described in §1. A separate design review is available on request.
