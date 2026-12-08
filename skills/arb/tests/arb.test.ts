@@ -105,6 +105,10 @@ beforeEach(() => {
 import fs from "node:fs";
 import path from "node:path";
 const args = process.argv.slice(2);
+if (args.join(" ") === "debug models --bundled") {
+  console.log(JSON.stringify({models: []}));
+  process.exit(0);
+}
 const outIdx = args.indexOf("-o");
 const outFile = outIdx >= 0 ? args[outIdx + 1] : "";
 const modelIdx = args.indexOf("-m");

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { endpointOrigin, resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
@@ -76,6 +76,31 @@ function extractTextFromContent(content: unknown): string {
 export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
   const codexBin = resolveExecutable("ARB_CODEX_BIN", "codex");
   const runtime = codexRuntime(ctx);
+  const env = {
+    ...workerEnvironment(process.env),
+    CODEX_HOME: runtime.home,
+    TMPDIR: runtime.scratch,
+    ARB_ACTIVE_WORKER: "1",
+    ARB_WORKSPACE: ctx.worktree,
+  };
+  if (!runtime.configuredCatalog) {
+    // An explicit local catalog keeps every auth mode and ETag refresh offline.
+    // Pin the binary's own metadata for this lineage, including older resumes.
+    const catalog = path.join(runtime.home, "bundled-models.json");
+    if (!fs.existsSync(catalog)) {
+      const bundled = spawnSync(codexBin, ["debug", "models", "--bundled"], {
+        cwd: runtime.cwd, env, encoding: "utf8", timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
+      });
+      if (bundled.error) throw bundled.error;
+      if (bundled.status !== 0) {
+        throw new Error("Codex could not export its bundled model catalog: " + bundled.stderr.trim());
+      }
+      const temporary = path.join(runtime.scratch, "bundled-models.tmp");
+      fs.writeFileSync(temporary, bundled.stdout, { mode: 0o600 });
+      fs.renameSync(temporary, catalog);
+    }
+    runtime.args.push("-c", "model_catalog_json=" + JSON.stringify(catalog));
+  }
   const sourceSession = ctx.resumeSessionId ?? ctx.forkSessionId;
   if (runtime.legacyParent && sourceSession) {
     const old = findCodexRollout(sourceSession, runtime.source);
@@ -238,7 +263,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
   const exitCode = await new Promise<number>((resolve, reject) => {
     const child = spawn(codexBin, args, {
       cwd: runtime.cwd,
-      env: {...workerEnvironment(process.env), CODEX_HOME:runtime.home, TMPDIR:runtime.scratch, ARB_ACTIVE_WORKER:"1", ARB_WORKSPACE:ctx.worktree},
+      env,
       stdio: ["pipe", "pipe", "pipe"],
     });
 

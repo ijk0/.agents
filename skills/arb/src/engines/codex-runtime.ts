@@ -58,7 +58,7 @@ export function codexRuntime(
     // Bun 1.4 provides stringify; earlier @types/bun releases only declare parse.
     const toml = Bun.TOML as typeof Bun.TOML & { stringify(value: object): string };
     fs.writeFileSync(cfgPath, toml.stringify(cfg), { mode: 0o600 });
-    for (const name of ["auth.json", "models_cache.json", "installation_id"]) {
+    for (const name of ["auth.json", "installation_id"]) {
       const file = path.join(source, name);
       if (fs.existsSync(file)) {
         if (name === "auth.json") fs.symlinkSync(fs.realpathSync(file), path.join(home, name));
@@ -165,6 +165,8 @@ export function codexRuntime(
   const args = [
     "--skip-git-repo-check",
     "-c",
+    "features.plugins=false",
+    "-c",
     'default_permissions="arb-worker"',
     "-c",
     "permissions.arb-worker.filesystem={" + rules + "}",
@@ -172,6 +174,7 @@ export function codexRuntime(
     "permissions.arb-worker.network.enabled=false",
   ];
   const frozen = Bun.TOML.parse(fs.readFileSync(cfgPath, "utf8")) as {
+    model_catalog_json?: string;
     model_provider?: string;
     openai_base_url?: string;
     model_providers?: Record<string, { base_url?: string }>;
@@ -184,6 +187,7 @@ export function codexRuntime(
     cwd,
     scratch,
     args,
+    configuredCatalog: frozen.model_catalog_json,
     source,
     provider,
     endpoint,

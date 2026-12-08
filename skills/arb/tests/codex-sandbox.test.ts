@@ -86,10 +86,9 @@ test.skipIf(process.platform !== "darwin" || !codex)(
   },
 );
 
-// A real exec/resume/fork cycle against a loopback-only Responses endpoint.
-// The request history proves which conversation the CLI actually restored.
+// A real exec/resume/fork cycle with separate loopback catalog and inference routes.
 test.skipIf(process.platform !== "darwin" || !codex)(
-  "Codex restores the parent turn from its neutral workspace",
+  "Codex restores the parent turn without syncing plugins or fetching the model catalog",
   async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "arb-codex-local-")));
     const repo = path.join(root, "repo");
@@ -97,11 +96,17 @@ test.skipIf(process.platform !== "darwin" || !codex)(
     const client = path.join(root, "client");
     const replies: string[] = [];
     const histories: string[] = [];
+    const catalogRequests: string[] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       async fetch(request) {
-        if (!new URL(request.url).pathname.endsWith("/responses")) return new Response("", { status: 404 });
+        const { pathname } = new URL(request.url);
+        if (pathname.endsWith("/models")) {
+          catalogRequests.push(request.method + " " + pathname);
+          return new Response("", { status: 404 });
+        }
+        if (!pathname.endsWith("/responses")) return new Response("", { status: 404 });
         const body = await request.json() as { input: unknown; model: string };
         histories.push(JSON.stringify(body.input));
         const reply = "fixture-" + crypto.randomUUID();
@@ -140,22 +145,25 @@ test.skipIf(process.platform !== "darwin" || !codex)(
           { type: "response.completed", response },
         ];
         return new Response(events.map((event) => "data: " + JSON.stringify(event) + "\n\n").join(""), {
-          headers: { "content-type": "text/event-stream" },
+          headers: { "content-type": "text/event-stream", "X-Models-Etag": reply },
         });
       },
     });
     try {
       fs.mkdirSync(client);
       fs.mkdirSync(ledger);
+      fs.writeFileSync(path.join(client, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "local-catalog-fixture" }));
       expect(spawnSync("git", ["init", "-q", repo]).status).toBe(0);
       fs.writeFileSync(
         path.join(client, "config.toml"),
         [
           'model_provider="fixture"',
           "[model_providers.fixture]",
-          'name="Loopback fixture"',
+          'name="OpenAI"',
           'wire_api="responses"',
+          "requires_openai_auth=true",
           'base_url="' + server.url.origin + '/v1"',
+          'model_catalog_url="' + server.url.origin + '/v1/models"',
           "request_max_retries=0",
           "stream_max_retries=0",
         ].join("\n"),
@@ -204,6 +212,10 @@ test.skipIf(process.platform !== "darwin" || !codex)(
           0,
         );
         const row = JSON.parse(output).attempts[0];
+        const sessions = path.join(ledger, "sessions", "codex");
+        const lineage = fs.readFileSync(path.join(sessions, row.attempt_id + ".lineage"), "utf8");
+        // Codex acquires this lock before trying Git or either HTTP fallback.
+        expect(fs.existsSync(path.join(sessions, lineage, ".tmp", "plugins.sync.lock"))).toBe(false);
         expect(JSON.parse(row.model_evidence)).toMatchObject({
           provider: "fixture",
           endpointOrigin: server.url.origin,
@@ -212,6 +224,7 @@ test.skipIf(process.platform !== "darwin" || !codex)(
         return row;
       };
       const first = await run("fresh");
+      expect(catalogRequests).toEqual([]);
       const firstReply = replies.at(-1)!;
       const resumed = await run("resumed", ["--resume", first.attempt_id]);
       expect(resumed.engine_session_id).toBe(first.engine_session_id);
@@ -220,6 +233,23 @@ test.skipIf(process.platform !== "darwin" || !codex)(
       const fork = await run("fork", ["--fork", resumed.attempt_id]);
       expect(fork.engine_session_id).not.toBe(resumed.engine_session_id);
       expect(histories.at(-1)).toContain(secondReply);
+      // A provider-specific local catalog still supplies model metadata for new workers.
+      const catalog = JSON.parse(fs.readFileSync(
+        path.join(ledger, "sessions", "codex", first.attempt_id, "bundled-models.json"), "utf8",
+      ));
+      const customInstruction = "Local provider catalog fixture instructions.";
+      for (const model of catalog.models) {
+        model.base_instructions = customInstruction;
+        model.model_messages = null;
+      }
+      const customCatalog = path.join(client, "custom-models.json");
+      fs.writeFileSync(customCatalog, JSON.stringify(catalog));
+      const config = path.join(client, "config.toml");
+      const localRoute = "model_catalog_json=" + JSON.stringify(customCatalog) + "\n";
+      fs.writeFileSync(config, localRoute + fs.readFileSync(config, "utf8"));
+      await run("custom");
+      expect(histories.at(-1)).toContain(customInstruction);
+      expect(catalogRequests).toEqual([]);
     } finally {
       server.stop(true);
       fs.rmSync(root, { recursive: true, force: true });
