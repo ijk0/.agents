@@ -60,6 +60,7 @@ import { ignoredInputs } from "./inputs.ts";
 import { protectedReviewEvidence } from "./review-evidence.ts";
 import { superviseGate, witnessSession } from "./process-tree.ts";
 import { runAgyEngine } from "./engines/agy.ts";
+import { awaitNativeReview, bindNativeChild, nativeParent, nativeRequest, readNativeRequest, type NativeHost, type NativeReview } from "./engines/agy-native.ts";
 import { runClaudeEngine } from "./engines/claude.ts";
 import { runCodexEngine } from "./engines/codex.ts";
 import { runPiEngine } from "./engines/pi.ts";
@@ -94,11 +95,11 @@ ${h("Usage:")}
 
   ${c("arb review")} --brief <impl-brief.md> [--task <id>] [-C <dir>]
              [--reply <reply.md>] [--scope <text>] [--base <git-rev>]
-             [--extra-file <file.md>] [--important | --three-way] [--impl-family <family>]
-             [--cross-model <engine:model[@effort]>] [--no-launch] [--detach] [--json]
+             [--extra-file <file.md>] [--important] [--impl-family <family>]
+             [--agy-host <conversation-id>] [--no-launch] [--detach] [--json]
 
   ${c("arb cancel")} <attempt-id> [--json]
-  ${c("arb wait")} <attempt-id...> [--timeout <sec>] [--kill-on-timeout] [--json]
+  ${c("arb wait")} <attempt-id...> [--agy-child <conversation-id>] [--timeout <sec>] [--kill-on-timeout] [--json]
   ${c("arb status")} [--task <id>] [-C <dir>] [--all] [--json]
   ${c("arb reconcile")} [-C <dir>] [--all] [--abandon-dead] [--json]
 
@@ -492,7 +493,8 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
     } else if (attempt.engine === "claude") {
       res = await runClaudeEngine(engineCtx);
     } else if (attempt.engine === "agy") {
-      res = await runAgyEngine(engineCtx);
+      const handoff = readNativeRequest(db.logsDir, attempt);
+      res = handoff ? await awaitNativeReview(db, attempt, handoff) : await runAgyEngine(engineCtx);
     } else {
       res = await runPiEngine(engineCtx);
     }
@@ -567,8 +569,9 @@ function launchAttempt(opts: {
   forkFrom?: string;
   important?: boolean;
   reviewRound?: string;
+  agyHost?: NativeHost;
   liveRead?: boolean;
-}): AttemptRecord & { recovered?: true } {
+}): AttemptRecord & { recovered?: true; nativeReview?: NativeReview } {
   const realWorktree = resolveWorktree(opts.worktree);
   const projectSlug = computeProjectSlug(realWorktree);
   const artifacts = deriveArtifactPaths(opts.briefPath);
@@ -608,7 +611,10 @@ function launchAttempt(opts: {
     runDir: fs.realpathSync(opts.worktree),
     reviewRound: opts.reviewRound,
   });
-  if (attempt.attempt_id !== attemptId) return { ...attempt, recovered: true };
+  if (attempt.attempt_id !== attemptId) {
+    const needsDispatch = attempt.status === "running" && !attempt.engine_session_id;
+    return { ...attempt, recovered: true, nativeReview: needsDispatch ? readNativeRequest(opts.db.logsDir, attempt) : undefined };
+  }
 
   // Remove any previous run's .reply.md so its existence means THIS run produced a reply
   try {
@@ -628,6 +634,11 @@ function launchAttempt(opts: {
   });
 
   const arbEntrypoint = path.join(opts.skillDir, "bin", "arb");
+  const handoff = opts.agyHost ? nativeRequest(opts.agyHost, attempt, opts.db.frozenBrief(attempt)) : undefined;
+  if (handoff) {
+    fs.writeFileSync(path.join(opts.db.logsDir, attemptId + ".agy-native.json"), JSON.stringify(handoff), { mode: 0o600, flag: "wx" });
+    appendResultLine(attempt.result_path, "[arb:agy] awaiting native subagent from host " + handoff.parent);
+  }
   const child = spawn(process.execPath, [arbEntrypoint, "_worker", attempt.attempt_id], {
     cwd: "/",
     env: { ...process.env, ARB_HOME: opts.db.arbHome },
@@ -640,7 +651,12 @@ function launchAttempt(opts: {
     opts.db.bindAttemptPid(attempt.attempt_id, child.pid);
   }
 
-  return opts.db.getAttempt(attempt.attempt_id)!;
+  return { ...opts.db.getAttempt(attempt.attempt_id)!, nativeReview: handoff };
+}
+
+function printNativeReview(review: NativeReview): void {
+  process.stdout.write("[arb] Host: call " + review.tool + " with " + JSON.stringify(review.args) + "\n");
+  process.stdout.write("[arb] Bind the returned conversationId and await the review: " + review.wait + "\n");
 }
 
 function timeoutSeconds(value: string | boolean | undefined): number {
@@ -842,6 +858,7 @@ async function cmdRun(
       worktree,
       roleName,
       route: validatedRoute,
+      agyHost: nativeParent(flags["agy-host"], baseRoute ?? validatedRoute, roleName),
       liveRead: Boolean(flags.live),
       briefPath: briefArg,
       inputFiles,
@@ -855,13 +872,14 @@ async function cmdRun(
     db.close();
   }
 
-  if (flags.detach) {
+  if (flags.detach || (launched.nativeReview && launched.status === "running")) {
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(launched, null, 2)}\n`);
     } else {
       process.stdout.write(
         `[arb] ${launched.recovered ? "recovered" : "detached"} attempt-id: ${launched.attempt_id} status=${launched.status} pid=${launched.pid ?? "?"} result=${launched.result_path}\n`,
       );
+      if (launched.nativeReview && launched.status === "running") printNativeReview(launched.nativeReview);
     }
     return 0;
   }
@@ -913,7 +931,7 @@ async function cmdReview(
     if (writer && writer.brief_path !== implArtifacts.briefPath) {
       throw new ArbGuardError("BRIEF_MISMATCH", `latest implementation used ${writer.brief_path}`);
     }
-    const isThreeWay = Boolean(flags["three-way"] || task?.required_reviews === 3);
+    if (flags["three-way"]) process.stderr.write("[arb] --three-way now uses the two configured reviewers.\n");
     const reviewInput = writer ? db.frozenBrief(writer) : implArtifacts.briefPath;
     const root = db.rootWriter(projectSlug, taskId);
     const approvedRoot = db.currentContract(projectSlug, taskId) ?? undefined;
@@ -930,7 +948,7 @@ async function cmdReview(
       : "Inspect the files in the full candidate directory against the original requirements.";
     const scope = [fullScope, typeof flags.base === "string" && flags.base !== base ? "Additional comparison: " + flags.base : "",
       typeof flags.scope === "string" ? flags.scope : ""].filter(Boolean).join("\n");
-    const isImportant = Boolean(flags.important || task?.important || isThreeWay);
+    const isImportant = Boolean(flags.important || task?.important || flags["three-way"]);
 
     const explicitImplFam =
       typeof flags["impl-family"] === "string"
@@ -946,167 +964,51 @@ async function cmdReview(
       }
       writers.add(explicitImplFam);
     }
-    const eligible = (model: string) => {
-      const family = classifyModelFamily(model);
-      return family !== "other" && !writers.has(family);
-    };
-
-    let coldBase = cfg.roles.cold_review!;
-    if (!isImportant && writers.size > 0 && !eligible(coldBase.model)) {
-      const alt = [cfg.roles.cross_review, cfg.roles.cross_review_alt].find(
-        (candidate) => candidate && eligible(candidate.model),
-      );
-      if (!alt) {
-        throw new ArbGuardError(
-          "SELF_FAMILY_REVIEW_FORBIDDEN",
-          `cold-review family must be independent of ${[...writers].join(", ")}`,
-        );
-      }
-      coldBase = alt;
-    }
-
-    // Keep the configured cold route when a legal independent cross leg exists.
-    // Otherwise try a different cold family and put the independent route on cross.
-    let crossChoice: RoleRoute | undefined;
-    let crossName: "cross_review" | "cross_review_alt" = "cross_review";
-    let thirdChoice: RoleRoute | undefined;
-    if (isImportant) {
-      if (!writers.size) throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "important review requires identified writers");
-      const routes = [coldBase, cfg.roles.cross_review!, cfg.roles.cross_review_alt!];
-      const crossOptions = typeof flags["cross-model"] === "string"
-        ? [parseRouteShorthand(flags["cross-model"], "read-only")]
-        : [routes[1]!, routes[2]!, routes[0]!];
-      outer: for (const cold of routes) for (const cross of crossOptions) {
-        const coldFamily = classifyModelFamily(cold.model);
-        const crossFamily = classifyModelFamily(cross.model);
-        if (coldFamily === "other" || !eligible(cross.model) || coldFamily === crossFamily) continue;
-        const third = routes.find(route => ![coldFamily, crossFamily, "other"].includes(classifyModelFamily(route.model)));
-        if (isThreeWay && !third) continue;
-        coldBase = cold; crossChoice = cross; thirdChoice = isThreeWay ? third : undefined;
-        crossName = cross === cfg.roles.cross_review_alt ? "cross_review_alt" : "cross_review";
-        break outer;
-      }
-      if (!crossChoice) throw new ArbGuardError("SELF_FAMILY_REVIEW_FORBIDDEN", "no configured pair satisfies reviewer independence");
-    }
-    const coldRoute = validateRoleRoute("cold_review", {
+    const coldBase = cfg.roles.cold_review!;
+    const cold = validateRoleRoute("cold_review", {
       ...coldBase,
-      effort:
-        typeof flags.effort === "string"
-          ? flags.effort
-          : isImportant && coldBase.engine === "codex"
-            ? "max"
-            : coldBase.effort,
-      sandbox: "read-only",
+      effort: typeof flags.effort === "string" ? flags.effort
+        : isImportant && coldBase.engine === "codex" ? "max" : coldBase.effort,
     });
-
-    const crossRoleName = crossChoice ? crossName : null;
-    const crossRoute = crossChoice && crossRoleName ? validateRoleRoute(crossRoleName, {...crossChoice, sandbox:"read-only"}) : null;
-    let crossBriefPath: string | null = null;
-    const thirdRoleName = thirdChoice ? (crossName === "cross_review" ? "cross_review_alt" : "cross_review") : null;
-    const thirdRoute = thirdChoice && thirdRoleName ? validateRoleRoute(thirdRoleName, {...thirdChoice,sandbox:"read-only"}) : null;
-    let thirdBriefPath: string | null = null;
-    // Build review briefs after all route & family guards pass
-    const coldBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "review");
-    buildReviewBrief({
-      skillDir: ctx.skillDir,
-      implBriefPath: reviewInput,
-      rootBriefPath,
-      approvedRoot, protectedEvidence,
-      replyPath,
-      scope,
-      extraFilePath,
-      outPath: coldBriefPath,
-      legLabel: "cold_review",
-    });
-
-    if (crossRoleName && crossRoute) {
-      crossBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "cross-review");
-      buildReviewBrief({
-        skillDir: ctx.skillDir,
-        implBriefPath: reviewInput,
-        rootBriefPath,
-        approvedRoot, protectedEvidence,
-        replyPath,
-        scope,
-        extraFilePath,
-        outPath: crossBriefPath,
-        legLabel: `${crossRoleName}:${crossRoute.engine}:${crossRoute.model}`,
-      });
+    const cross = cfg.roles.cross_review!;
+    if (typeof flags["cross-model"] === "string") {
+      const requested = parseRouteShorthand(flags["cross-model"], "read-only");
+      if (requested.engine !== cross.engine || requested.model !== cross.model || requested.effort !== cross.effort) {
+        throw new ArbGuardError("REVIEW_ROUTE_MISMATCH", `cross_review is configured as ${cross.engine}:${cross.model}@${cross.effort}. Run arb review with the configured reviewers.`);
+      }
+    }
+    const families = [cold, cross].map(route => classifyModelFamily(route.model));
+    if (writers.has("other")) throw new ArbGuardError("UNKNOWN_WRITER_FAMILY", "the candidate has an unidentified writer");
+    if (families.includes("other") || families[0] === families[1]) {
+      throw new ArbGuardError("SELF_FAMILY_REVIEW_FORBIDDEN", "configure two distinct reviewer families so each writer receives an independent review");
     }
 
-    if (thirdRoleName && thirdRoute) {
-      thirdBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "third-review");
+    const crossHost = flags["no-launch"] ? undefined : nativeParent(flags["agy-host"], cross, "cross_review");
+    const plannedLegs = [
+      { role: "cold_review", route: cold, suffix: "review", agyHost: undefined },
+      { role: "cross_review", route: cross, suffix: "cross-review", agyHost: crossHost },
+    ].map(({ role, route, suffix, agyHost }) => {
+      const briefPath = nextReviewBriefPath(implArtifacts.briefPath, suffix);
       buildReviewBrief({
-        skillDir: ctx.skillDir,
-        implBriefPath: reviewInput,
-        rootBriefPath,
-        approvedRoot, protectedEvidence,
-        replyPath,
-        scope,
-        extraFilePath,
-        outPath: thirdBriefPath,
-        legLabel: `three_way:${thirdRoute.engine}:${thirdRoute.model}`,
+        skillDir: ctx.skillDir, implBriefPath: reviewInput, rootBriefPath, approvedRoot,
+        protectedEvidence, replyPath, scope, extraFilePath, outPath: briefPath,
+        legLabel: `${role}:${route.engine}:${route.model}`,
       });
-    }
+      return { role, route, briefPath, briefSha256: hashFileSha256(briefPath), agyHost };
+    });
 
     if (flags["no-launch"]) {
-      const written = [
-        coldBriefPath,
-        ...(crossBriefPath ? [crossBriefPath] : []),
-        ...(thirdBriefPath ? [thirdBriefPath] : []),
-      ];
-      if (flags.json) {
-        process.stdout.write(`${JSON.stringify({ reviewBriefs: written }, null, 2)}\n`);
-      } else {
-        for (const p of written) process.stdout.write(`[arb] review brief written: ${p}\n`);
-      }
+      const reviewBriefs = plannedLegs.map(leg => leg.briefPath);
+      if (flags.json) process.stdout.write(JSON.stringify({ reviewBriefs }, null, 2) + "\n");
+      else for (const file of reviewBriefs) process.stdout.write(`[arb] review brief written: ${file}\n`);
       return 0;
     }
 
-    const plannedLegs: {
-      role: string;
-      route: RoleRoute;
-      briefPath: string;
-      briefSha256: string;
-      important: boolean;
-    }[] = [
-      {
-        role: "cold_review",
-        route: coldRoute,
-        briefPath: coldBriefPath,
-        briefSha256: hashFileSha256(coldBriefPath),
-        important: isImportant,
-      },
-    ];
-    if (crossRoleName && crossRoute && crossBriefPath) {
-      plannedLegs.push({
-        role: crossRoleName,
-        route: crossRoute,
-        briefPath: crossBriefPath,
-        briefSha256: hashFileSha256(crossBriefPath),
-        important: true,
-      });
-    }
-    if (thirdRoleName && thirdRoute && thirdBriefPath) {
-      plannedLegs.push({
-        role: thirdRoleName,
-        route: thirdRoute,
-        briefPath: thirdBriefPath,
-        briefSha256: hashFileSha256(thirdBriefPath),
-        important: true,
-      });
-    }
-
     const reviewRound = db.beginReview({
-      treeHash: tree.hash,
-      projectSlug,
-      taskId,
-      worktree,
-      required: isThreeWay ? 3 : isImportant ? 2 : 1,
-      writerId: task?.latest_write_attempt_id ?? null,
-      legs: plannedLegs,
+      treeHash: tree.hash, projectSlug, taskId, worktree, important: isImportant,
+      writerId: task?.latest_write_attempt_id ?? null, legs: plannedLegs,
     });
-    const launched: AttemptRecord[] = [];
+    const launched: ReturnType<typeof launchAttempt>[] = [];
     for (const leg of plannedLegs) {
       launched.push(
         launchAttempt({
@@ -1117,14 +1019,17 @@ async function cmdReview(
           reviewRound,
           roleName: leg.role,
           route: leg.route,
+          agyHost: leg.agyHost,
           briefPath: leg.briefPath,
           briefSha256: leg.briefSha256,
-          important: leg.important,
+          important: isImportant,
         }),
       );
     }
 
-    if (flags.detach) {
+    const native = launched.find(row => row.nativeReview)?.nativeReview;
+    if (native) native.wait = `arb wait ${launched.map(row => row.attempt_id).join(" ")} --agy-child <conversationId>`;
+    if (flags.detach || native) {
       if (flags.json) {
         process.stdout.write(`${JSON.stringify({ attempts: launched }, null, 2)}\n`);
       } else {
@@ -1132,6 +1037,7 @@ async function cmdReview(
           process.stdout.write(
             `[arb] detached review attempt-id: ${att.attempt_id} role=${att.role} engine=${att.engine} result=${att.result_path}\n`,
           );
+          if (att.nativeReview) printNativeReview(att.nativeReview);
         }
       }
       return 0;
@@ -1328,7 +1234,7 @@ function cmdReject(flags: Record<string, string | boolean>): number {
 
     if (res.stopRuleTriggered) {
       process.stderr.write(
-        `STOP_RULE_TRIGGERED: hit #${res.hitCount} for (${subsystem}, ${kind}) on project ${projectSlug}. Stop point fixes; enumerate the full Contract Table, run Step 0 design_review at max effort, then clear with 'arb reset-stop --task ${taskId}'.\n`,
+        `STOP_RULE_TRIGGERED: hit #${res.hitCount} for (${subsystem}, ${kind}) on project ${projectSlug}. Revisit the failing requirement and its test, then resume with 'arb reset-stop --task ${taskId}'.\n`,
       );
       return 2;
     }
@@ -1578,6 +1484,18 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
       }
       case "wait":
         if (rest.length === 0) throw new Error("usage: arb wait <attempt-id...>");
+        if (flags["agy-child"]) {
+          const db = new ArbDatabase();
+          try {
+            const native = rest.filter(id => {
+              const row = db.getAttempt(id);
+              if (!row) throw new ArbGuardError("UNKNOWN_ATTEMPT", `attempt not found: ${id}`);
+              return readNativeRequest(db.logsDir, row) !== undefined;
+            });
+            if (native.length !== 1) throw new Error("--agy-child requires one native reviewer among the requested attempts");
+            bindNativeChild(db, native[0]!, flags["agy-child"]);
+          } finally { db.close(); }
+        }
         return await waitForAttempts({
           attemptIds: rest,
           timeoutSec: timeoutSeconds(flags.timeout),
