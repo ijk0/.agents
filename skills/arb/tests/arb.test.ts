@@ -72,6 +72,10 @@ beforeEach(() => {
     `#!/usr/bin/env bun
 import fs from "node:fs";
 const args = process.argv.slice(2);
+if (args[0] === "debug" && args[1] === "models" && args.includes("--bundled")) {
+  console.log(JSON.stringify({ models: [{ slug: "gpt-6.2-sol" }, { slug: "gpt-6.2-astra" }] }));
+  process.exit(0);
+}
 const stdin = await new Response(Bun.stdin.stream()).text();
 const behavior = process.env.MOCK_BEHAVIOR || "ok";
 if (behavior === "sleep") {
@@ -275,7 +279,11 @@ describe("arb streamlined Fable-GPT orchestration", () => {
     expect(first.status).toBe(0);
     const firstAtt = JSON.parse(first.stdout).attempts[0];
     expect(firstAtt.status).toBe("completed");
-    expect(fs.readFileSync(firstAtt.reply_path, "utf8")).toContain('"-s","workspace-write"');
+    const firstReply = fs.readFileSync(firstAtt.reply_path, "utf8");
+    expect(firstReply).toContain('"-s","workspace-write"');
+    const cachedCatalog = path.join(arbHome, "cache", "codex-bundled-models.json");
+    expect(fs.existsSync(cachedCatalog)).toBe(true);
+    expect(firstReply).toContain(JSON.stringify(`model_catalog_json=${JSON.stringify(cachedCatalog)}`));
 
     // --recover attaches to the already-completed attempt without re-running
     const recovered = runArb(

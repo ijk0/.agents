@@ -1,9 +1,57 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+
+function hasUserModelCatalog(): boolean {
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  const cfgPath = path.join(codexHome, "config.toml");
+  if (!fs.existsSync(cfgPath)) return false;
+  try {
+    const parsed = Bun.TOML.parse(fs.readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+    return typeof parsed.model_catalog_json === "string" && parsed.model_catalog_json.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Cache Codex's own bundled model catalog under ~/.arb/cache so workers do not
+ * hit network timeouts refreshing `/models` on startup. Best-effort: returns
+ * undefined if the user already configured `model_catalog_json` or the binary
+ * does not support `debug models --bundled`.
+ */
+function ensureBundledModelCatalog(codexBin: string, arbHome: string): string | undefined {
+  if (hasUserModelCatalog()) return undefined;
+  const cacheDir = path.join(arbHome, "cache");
+  const catalogPath = path.join(cacheDir, "codex-bundled-models.json");
+  try {
+    const binStat = fs.statSync(fs.realpathSync(codexBin));
+    if (fs.existsSync(catalogPath)) {
+      const cacheStat = fs.statSync(catalogPath);
+      if (cacheStat.size > 0 && cacheStat.mtimeMs >= binStat.mtimeMs) {
+        return catalogPath;
+      }
+    }
+    const res = spawnSync(codexBin, ["debug", "models", "--bundled"], {
+      encoding: "utf8",
+      timeout: 10_000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (res.status !== 0 || !res.stdout || !res.stdout.trimStart().startsWith("{")) {
+      return fs.existsSync(catalogPath) ? catalogPath : undefined;
+    }
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const tmp = `${catalogPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, res.stdout, { mode: 0o600 });
+    fs.renameSync(tmp, catalogPath);
+    return catalogPath;
+  } catch {
+    return fs.existsSync(catalogPath) ? catalogPath : undefined;
+  }
+}
 
 function extractTextFromContent(content: unknown): string {
   if (typeof content === "string") return content;
@@ -57,10 +105,13 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
           "permissions.arb-ro.network.enabled=false",
         ];
 
+    const bundledCatalog = ensureBundledModelCatalog(codexBin, ctx.arbHome);
+
     const commonFlags = [
       "--skip-git-repo-check",
       "-c",
       "features.plugins=false",
+      ...(bundledCatalog ? ["-c", `model_catalog_json=${JSON.stringify(bundledCatalog)}`] : []),
       "-m",
       ctx.model,
       "-c",
