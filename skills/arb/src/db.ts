@@ -37,6 +37,7 @@ export interface AttemptRecord {
   engine_pid: number | null;
   status: AttemptStatus | "unknown";
   verdict: string | null;
+  start_tree_hash: string | null;
   exit_code: number | null;
   error_message: string | null;
   started_at: string;
@@ -49,6 +50,7 @@ export interface GateRecord {
   project_slug: string;
   worktree: string;
   command: string;
+  start_tree_hash: string | null;
   tree_hash: string;
   log_path: string;
   status: "running" | "passed" | "failed";
@@ -158,6 +160,7 @@ export class ArbDatabase {
         project_slug TEXT NOT NULL,
         worktree TEXT NOT NULL,
         command TEXT NOT NULL,
+        start_tree_hash TEXT,
         tree_hash TEXT NOT NULL DEFAULT '',
         log_path TEXT NOT NULL,
         status TEXT NOT NULL,
@@ -188,6 +191,16 @@ export class ArbDatabase {
     }
     if (!cols.has("fork_from")) {
       this.db.exec("ALTER TABLE attempts ADD COLUMN fork_from TEXT");
+    }
+    if (!cols.has("start_tree_hash")) {
+      this.db.exec("ALTER TABLE attempts ADD COLUMN start_tree_hash TEXT");
+    }
+
+    const gateCols = new Set(
+      (this.db.query("PRAGMA table_info(gates)").all() as { name: string }[]).map((c) => c.name),
+    );
+    if (!gateCols.has("start_tree_hash")) {
+      this.db.exec("ALTER TABLE gates ADD COLUMN start_tree_hash TEXT");
     }
   }
 
@@ -228,6 +241,39 @@ export class ArbDatabase {
       )
       .get(projectSlug, taskId) as { cnt: number };
     return row?.cnt ?? 0;
+  }
+
+  getRunningColdReview(projectSlug: string, taskId: string): AttemptRecord | null {
+    return (
+      (this.db
+        .query(
+          "SELECT * FROM attempts WHERE project_slug = ? AND task_id = ? AND role = 'cold_review' AND status = 'running' ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(projectSlug, taskId) as AttemptRecord | null) ?? null
+    );
+  }
+
+  getLatestCompletedColdReview(
+    projectSlug: string,
+    taskId: string,
+  ): { attempt: AttemptRecord; roundCount: number } | null {
+    const roundCount = this.countCompletedColdReviews(projectSlug, taskId);
+    if (roundCount === 0) return null;
+    const attempt = this.db
+      .query(
+        "SELECT * FROM attempts WHERE project_slug = ? AND task_id = ? AND role = 'cold_review' AND status = 'completed' ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(projectSlug, taskId) as AttemptRecord | null;
+    return attempt ? { attempt, roundCount } : null;
+  }
+
+  findTaskIdForBrief(projectSlug: string, briefPath: string): string | null {
+    const row = this.db
+      .query(
+        "SELECT task_id FROM attempts WHERE project_slug = ? AND brief_path = ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(projectSlug, briefPath) as { task_id: string } | null;
+    return row?.task_id ?? null;
   }
 
   private evictDeadLocks(): void {
@@ -335,6 +381,7 @@ export class ArbDatabase {
     briefPath: string;
     resultPath: string;
     replyPath: string;
+    startTreeHash?: string;
     maxReviewRounds?: number;
   }): AttemptRecord {
     this.refreshStaleRunningStates(opts.worktree);
@@ -352,6 +399,14 @@ export class ArbDatabase {
       }
 
       if (opts.role === "cold_review") {
+        const inFlight = this.getRunningColdReview(opts.projectSlug, opts.taskId);
+        if (inFlight) {
+          throw new ArbGuardError(
+            "REVIEW_IN_FLIGHT",
+            `task "${opts.taskId}" already has an active cold_review (${inFlight.attempt_id}); wait for or cancel it before starting another review round.`,
+            2,
+          );
+        }
         const maxRounds = opts.maxReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS;
         const done = this.countCompletedColdReviews(opts.projectSlug, opts.taskId);
         if (done >= maxRounds) {
@@ -423,8 +478,8 @@ export class ArbDatabase {
             requested_model, requested_effort, observed_model, model_family,
             permission_mode, resume_from, fork_from, engine_session_id,
             brief_path, result_path, reply_path, pid, engine_pid,
-            status, verdict, exit_code, error_message, started_at, finished_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, 'running', NULL, NULL, NULL, ?, NULL)`,
+            status, verdict, start_tree_hash, exit_code, error_message, started_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, 'running', NULL, ?, NULL, NULL, ?, NULL)`,
         )
         .run(
           opts.attemptId,
@@ -442,6 +497,7 @@ export class ArbDatabase {
           opts.briefPath,
           opts.resultPath,
           opts.replyPath,
+          opts.startTreeHash ?? null,
           now,
         );
 
@@ -615,6 +671,7 @@ export class ArbDatabase {
     projectSlug: string;
     worktree: string;
     command: string;
+    startTreeHash: string;
     treeHash: string;
     logPath: string;
     startedAtMs: number;
@@ -622,10 +679,10 @@ export class ArbDatabase {
     this.db
       .query(
         `INSERT INTO gates (
-          gate_id, task_id, project_slug, worktree, command, tree_hash,
+          gate_id, task_id, project_slug, worktree, command, start_tree_hash, tree_hash,
           log_path, status, exit_code, fresh_reports, stale_reports,
           error_message, started_at_ms, finished_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, 0, 0, NULL, ?, NULL)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, 0, 0, NULL, ?, NULL)`,
       )
       .run(
         opts.gateId,
@@ -633,6 +690,7 @@ export class ArbDatabase {
         opts.projectSlug,
         opts.worktree,
         opts.command,
+        opts.startTreeHash,
         opts.treeHash,
         opts.logPath,
         opts.startedAtMs,

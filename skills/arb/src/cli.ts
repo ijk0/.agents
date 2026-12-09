@@ -57,6 +57,7 @@ import {
 import {
   computeProjectSlug,
   containsPath,
+  currentGitHead,
   defaultReviewScope,
   overlappingTrees,
   resolveWorktree,
@@ -192,13 +193,15 @@ function parseFlags(argv: string[]): {
 }
 
 function inferTaskIdFromBrief(briefPath: string): string {
-  return (
-    path
-      .basename(briefPath, ".md")
-      .replace(/^\d{8,14}[-_]?/, "")
-      .replace(/-(?:impl-)?(?:cross-)?review(?:-r\d+)?$/, "")
-      .replace(/-impl$/, "") || "task"
-  );
+  let stem = path.basename(briefPath, ".md").replace(/^\d{8,14}[-_]?/, "");
+  const suffixRe =
+    /[-_](?:impl|fix|patch|round|rev|recheck|cold[-_]?review|cross[-_]?review|design[-_]?review|review)(?:[-_]?r?\d+)?$/i;
+  let prev = "";
+  while (stem && stem !== prev) {
+    prev = stem;
+    stem = stem.replace(suffixRe, "");
+  }
+  return stem || "task";
 }
 
 function parseMaxRounds(value: string | boolean | undefined): number {
@@ -563,6 +566,7 @@ function launchAttempt(opts: {
   });
 
   const attemptId = generateId("att");
+  const startTreeHash = currentGitHead(realWorktree) || undefined;
   const attempt = opts.db.createAttempt({
     attemptId,
     recover: opts.recover,
@@ -579,6 +583,7 @@ function launchAttempt(opts: {
     briefPath: artifacts.briefPath,
     resultPath: artifacts.resultPath,
     replyPath: artifacts.replyPath,
+    startTreeHash,
     maxReviewRounds: opts.maxReviewRounds,
   });
 
@@ -810,7 +815,6 @@ async function cmdRun(
     briefArg = publishBrief(directory, submit, fs.readFileSync(0));
   }
 
-  const taskId = typeof flags.task === "string" ? flags.task : inferTaskIdFromBrief(briefArg);
   const resumeFrom = typeof flags.resume === "string" ? flags.resume : undefined;
   const forkFrom = typeof flags.fork === "string" ? flags.fork : undefined;
   const maxReviewRounds = parseMaxRounds(flags["max-rounds"]);
@@ -818,6 +822,15 @@ async function cmdRun(
   const db = new ArbDatabase();
   let launched: ReturnType<typeof launchAttempt>;
   try {
+    const inheritedTaskId =
+      typeof flags.task !== "string" && (resumeFrom || forkFrom)
+        ? db.getAttempt(resumeFrom ?? forkFrom!)?.task_id
+        : undefined;
+    const taskId =
+      typeof flags.task === "string"
+        ? flags.task
+        : (inheritedTaskId ?? inferTaskIdFromBrief(briefArg));
+
     launched = launchAttempt({
       db,
       skillDir: ctx.skillDir,
@@ -880,7 +893,6 @@ async function cmdReview(
   const runDir = fs.realpathSync(typeof flags.C === "string" ? flags.C : process.cwd());
   const worktree = resolveWorktree(runDir);
   const projectSlug = computeProjectSlug(worktree);
-  const taskId = typeof flags.task === "string" ? flags.task : inferTaskIdFromBrief(implBrief);
   const implArtifacts = deriveArtifactPaths(implBrief);
   const extraFilePath = typeof flags["extra-file"] === "string" ? flags["extra-file"] : undefined;
   const maxRounds = parseMaxRounds(flags["max-rounds"]);
@@ -912,8 +924,22 @@ async function cmdReview(
 
   const db = new ArbDatabase();
   try {
+    db.refreshStaleRunningStates(worktree);
+    const taskId =
+      typeof flags.task === "string"
+        ? flags.task
+        : (db.findTaskIdForBrief(projectSlug, implArtifacts.briefPath) ??
+          inferTaskIdFromBrief(implBrief));
+
     if (!flags["no-launch"]) {
-      db.refreshStaleRunningStates(worktree);
+      const inFlight = db.getRunningColdReview(projectSlug, taskId);
+      if (inFlight) {
+        throw new ArbGuardError(
+          "REVIEW_IN_FLIGHT",
+          `task "${taskId}" already has an active cold_review (${inFlight.attempt_id}); wait for or cancel it before starting another review round.`,
+          2,
+        );
+      }
       const completedRounds = db.countCompletedColdReviews(projectSlug, taskId);
       if (completedRounds >= maxRounds) {
         throw new ArbGuardError(
@@ -924,6 +950,19 @@ async function cmdReview(
       }
     }
 
+    const prior = db.getLatestCompletedColdReview(projectSlug, taskId);
+    const priorReview =
+      prior && fs.existsSync(prior.attempt.reply_path) && fs.statSync(prior.attempt.reply_path).size > 0
+        ? {
+            round: prior.roundCount,
+            attemptId: prior.attempt.attempt_id,
+            replyPath: prior.attempt.reply_path,
+            replyText: fs.readFileSync(prior.attempt.reply_path, "utf8").trim(),
+            reviewedHead: prior.attempt.start_tree_hash,
+            currentHead: currentGitHead(worktree) || null,
+          }
+        : undefined;
+
     const reviewBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "review");
     buildReviewBrief({
       skillDir: ctx.skillDir,
@@ -931,6 +970,7 @@ async function cmdReview(
       replyPath,
       scope,
       extraFilePath,
+      priorReview,
       outPath: reviewBriefPath,
     });
 

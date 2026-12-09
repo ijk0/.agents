@@ -61,7 +61,7 @@ export async function runHostGate(opts: {
   const gateId = generateId("gate");
   const logPath = path.join(opts.db.logsDir, `${gateId}.log`);
   const markerPath = path.join(opts.db.logsDir, `${gateId}.start`);
-  const headSha = currentGitHead(realWorktree);
+  const startHead = currentGitHead(realWorktree);
 
   opts.db.db.transaction(() => {
     opts.db.acquireGateLock(realWorktree, gateId);
@@ -71,7 +71,8 @@ export async function runHostGate(opts: {
       projectSlug,
       worktree: realWorktree,
       command: JSON.stringify(opts.commandArgs),
-      treeHash: headSha,
+      startTreeHash: startHead,
+      treeHash: startHead,
       logPath,
       startedAtMs: Date.now(),
     });
@@ -170,11 +171,15 @@ export async function runHostGate(opts: {
       }
     }
 
+    const endHead = currentGitHead(realWorktree);
     let status: "passed" | "failed" = exitCode === 0 ? "passed" : "failed";
     let errorMessage: string | null = null;
 
     if (exitCode !== 0) {
       errorMessage = spawnError || `command exited with code ${exitCode}`;
+    } else if (startHead !== endHead) {
+      status = "failed";
+      errorMessage = `HEAD_CHANGED: gate started on ${startHead || "(none)"} and finished on ${endHead || "(none)"}`;
     } else if (verifyReports && staleReports > 0) {
       status = "failed";
       errorMessage = `STALE_TEST_REPORT: found ${staleReports} stale TEST-*.xml file(s) older than gate start marker in ${reportRoot}`;
@@ -187,7 +192,7 @@ export async function runHostGate(opts: {
       gateId,
       status,
       exitCode,
-      treeHash: currentGitHead(realWorktree) || headSha,
+      treeHash: endHead || startHead,
       freshReports,
       staleReports,
       errorMessage,
@@ -214,7 +219,7 @@ export async function runHostGate(opts: {
       gateId,
       status: "failed",
       exitCode: 1,
-      treeHash: headSha,
+      treeHash: startHead,
       freshReports: 0,
       staleReports: 0,
       errorMessage: err instanceof Error ? err.message : String(err),

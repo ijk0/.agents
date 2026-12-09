@@ -601,4 +601,202 @@ describe("arb streamlined Fable-GPT orchestration", () => {
     const handoffData = JSON.parse(handoff.stdout);
     expect(fs.existsSync(handoffData.handoffPath)).toBe(true);
   });
+
+  test("regression 1: blocks concurrent in-flight cold_review and normalizes wave-impl/fix1/fix2 to the same task", () => {
+    const impl = writeBrief("20261209-wave-impl", "# Wave Impl\n");
+    const fix1 = writeBrief("20261209-wave-fix1", "# Wave Fix 1\n");
+    const fix2 = writeBrief("20261209-wave-fix2", "# Wave Fix 2\n");
+
+    // Round 1 without --task -> inferred task_id = "wave"
+    const r1 = runArb(["review", "--brief", impl, "--json"], {
+      MOCK_REPLY: "Blocker: race in lock.\nARB-VERDICT: REJECT",
+    });
+    expect(r1.status).toBe(0);
+    expect(JSON.parse(r1.stdout).attempts[0].task_id).toBe("wave");
+
+    // Round 2 launched detached (still running) using wave-fix1.md without --task -> same "wave"
+    const r2Detached = runArb(["review", "--brief", fix1, "--detach", "--json"], {
+      MOCK_BEHAVIOR: "sleep",
+    });
+    expect(r2Detached.status).toBe(0);
+    const r2Att = JSON.parse(r2Detached.stdout).attempt;
+    expect(r2Att.task_id).toBe("wave");
+
+    // Concurrent dispatch while Round 2 is in flight must be rejected (REVIEW_IN_FLIGHT)
+    const concurrent = runArb(["review", "--brief", fix2]);
+    expect(concurrent.status).toBe(2);
+    expect(concurrent.stderr).toContain("REVIEW_IN_FLIGHT");
+
+    // Cancel sleeping Round 2, then run Round 2 to completion
+    expect(runArb(["cancel", r2Att.attempt_id]).status).toBe(0);
+    const r2Done = runArb(["review", "--brief", fix1, "--json"], {
+      MOCK_REPLY: "Blocker: second finding.\nARB-VERDICT: REJECT",
+    });
+    expect(r2Done.status).toBe(0);
+    expect(JSON.parse(r2Done.stdout).attempts[0].task_id).toBe("wave");
+
+    // Round 3 via wave-fix2.md without --task must hit REVIEW_ROUND_LIMIT
+    const r3Blocked = runArb(["review", "--brief", fix2]);
+    expect(r3Blocked.status).toBe(2);
+    expect(r3Blocked.stderr).toContain("REVIEW_ROUND_LIMIT");
+
+    // Custom --task on initial implement is inherited across --resume and arb review when --task is omitted
+    const customImpl = writeBrief("20261209-alpha-v1", "# Alpha\n");
+    const customFix = writeBrief("20261209-beta-patch", "# Alpha Patch\n");
+    const w1 = runArb([
+      "run",
+      "--role",
+      "implement",
+      "--task",
+      "custom-track",
+      "--brief",
+      customImpl,
+      "--json",
+    ]);
+    expect(w1.status).toBe(0);
+    const w1Att = JSON.parse(w1.stdout).attempts[0];
+    const w2 = runArb([
+      "run",
+      "--role",
+      "implement",
+      "--resume",
+      w1Att.attempt_id,
+      "--brief",
+      customFix,
+      "--json",
+    ]);
+    expect(w2.status).toBe(0);
+    expect(JSON.parse(w2.stdout).attempts[0].task_id).toBe("custom-track");
+    const revInherited = runArb(["review", "--brief", customFix, "--json"]);
+    expect(revInherited.status).toBe(0);
+    expect(JSON.parse(revInherited.stdout).attempts[0].task_id).toBe("custom-track");
+  });
+
+  test("regression 2: Round 2 review brief automatically includes Round 1 findings, reproductions, and fix delta", () => {
+    const impl = writeBrief("20261209-tracker-impl", "# Tracker Impl\n");
+    const fix1 = writeBrief("20261209-tracker-fix1", "# Tracker Fix 1\nFix disk-skip bug.\n");
+
+    const head1 = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).stdout.trim();
+    const r1 = runArb(["review", "--task", "tracker", "--brief", impl, "--json"], {
+      MOCK_REPLY:
+        "1. Blocker — disk 6 skipped at 132 mm spacing with 1.8x response. Repro: run fixture 132mm.\nARB-VERDICT: REJECT",
+    });
+    expect(r1.status).toBe(0);
+
+    // Commit a fix on HEAD before Round 2
+    fs.writeFileSync(path.join(repoDir, "tracker.txt"), "fixed\n", "utf8");
+    spawnSync("git", ["add", "tracker.txt"], { cwd: repoDir });
+    spawnSync("git", ["commit", "-q", "-m", "fix tracker"], { cwd: repoDir });
+    const head2 = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).stdout.trim();
+
+    // Round 2 without --extra-file must automatically embed Round 1 findings and git diff head1..head2
+    const r2 = runArb(["review", "--task", "tracker", "--brief", fix1, "--json"], {
+      MOCK_REPLY: "Verified fixed.\nARB-VERDICT: ACCEPT",
+    });
+    expect(r2.status).toBe(0);
+    const r2Data = JSON.parse(r2.stdout);
+    const r2BriefText = fs.readFileSync(r2Data.reviewBrief, "utf8");
+    expect(r2BriefText).toContain("Prior Review Round #1 Findings & Reproductions");
+    expect(r2BriefText).toContain("disk 6 skipped at 132 mm spacing with 1.8x response");
+    expect(r2BriefText).toContain(`git diff ${head1} ${head2}`);
+    expect(r2BriefText).toContain("This is a follow-up review");
+  });
+
+  test("regression 3: read-only Codex worker gets a writable per-attempt TMPDIR while keeping repo read-only", () => {
+    const brief = writeBrief("ro-probe", "# Read-only probe\n");
+    // Mock Codex verifies TMPDIR exists, is writable, and permissions.arb-ro.filesystem grants write to it
+    writeExecutable(
+      path.join(binDir, "mock-codex"),
+      `#!/usr/bin/env bun
+import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+const tmp = process.env.TMPDIR || "";
+if (!tmp || !fs.existsSync(tmp)) throw new Error("missing TMPDIR");
+const probeDir = path.join(tmp, "compiled-probe");
+fs.mkdirSync(probeDir, { recursive: true });
+fs.writeFileSync(path.join(probeDir, "out.txt"), "probe-ok", "utf8");
+const outIdx = args.indexOf("-o");
+const reply = JSON.stringify({ tmp, args });
+console.log(JSON.stringify({ type: "thread.started", thread_id: "ro-sid" }));
+console.log(JSON.stringify({ type: "turn.completed" }));
+if (outIdx >= 0) fs.writeFileSync(args[outIdx + 1], reply, "utf8");
+`,
+    );
+
+    const res = runArb(["run", "--role", "explore", "--task", "ro-check", "--brief", brief, "--json"]);
+    expect(res.status).toBe(0);
+    const att = JSON.parse(res.stdout).attempts[0];
+    const info = JSON.parse(fs.readFileSync(att.reply_path, "utf8")) as {
+      tmp: string;
+      args: string[];
+    };
+    expect(info.args).toContain('default_permissions="arb-ro"');
+    expect(info.args).not.toContain("read-only");
+    expect(
+      info.args.some(
+        (a) =>
+          a.includes('permissions.arb-ro.filesystem={":root"="read",') &&
+          a.includes(`${JSON.stringify(info.tmp)}="write"`),
+      ),
+    ).toBe(true);
+    // Dedicated scratch directory is cleaned up after attempt exits
+    expect(fs.existsSync(info.tmp)).toBe(false);
+
+    // Live macOS verification against the real codex sandbox binary if installed
+    const realCodex = Bun.which("codex");
+    if (process.platform === "darwin" && realCodex) {
+      const liveScratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "arb-live-ro-")));
+      try {
+        const probe = spawnSync(
+          realCodex,
+          [
+            "sandbox",
+            "-C",
+            fs.realpathSync(repoDir),
+            "-P",
+            "arb-ro",
+            "-c",
+            `permissions.arb-ro.filesystem={":root"="read",${JSON.stringify(liveScratch)}="write"}`,
+            "-c",
+            "permissions.arb-ro.network.enabled=false",
+            "--",
+            "/bin/sh",
+            "-c",
+            'mkdir -p "$TMPDIR/sub" && echo ok > "$TMPDIR/sub/f" && (touch ./repo-should-fail 2>/dev/null && exit 9 || true)',
+          ],
+          { env: { ...process.env, TMPDIR: liveScratch }, encoding: "utf8" },
+        );
+        expect(probe.status).toBe(0);
+        expect(fs.readFileSync(path.join(liveScratch, "sub", "f"), "utf8").trim()).toBe("ok");
+        expect(fs.existsSync(path.join(repoDir, "repo-should-fail"))).toBe(false);
+      } finally {
+        fs.rmSync(liveScratch, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("regression 4: gate invalidates result when HEAD advances before the gate exits", () => {
+    const commitA = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).stdout.trim();
+
+    // Gate command passes its assertion on commit A, then commits B before exiting 0
+    const res = runArb([
+      "gate",
+      "--task",
+      "head-drift",
+      "--json",
+      "--",
+      "sh",
+      "-c",
+      'echo "assertion passed on A" && echo "b" > b.txt && git add b.txt && git commit -q -m "commit B"',
+    ]);
+    expect(res.status).toBe(1);
+    const data = JSON.parse(res.stdout);
+    const commitB = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).stdout.trim();
+    expect(commitB).not.toBe(commitA);
+    expect(data.gate.status).toBe("failed");
+    expect(data.gate.start_tree_hash).toBe(commitA);
+    expect(data.gate.tree_hash).toBe(commitB);
+    expect(data.gate.error_message).toContain("HEAD_CHANGED");
+  });
 });

@@ -137,12 +137,22 @@ export function nextReviewBriefPath(implBriefPath: string, suffixTag = "review")
   return candidate;
 }
 
+export interface PriorReviewContext {
+  round: number;
+  attemptId: string;
+  replyPath: string;
+  replyText: string;
+  reviewedHead?: string | null;
+  currentHead?: string | null;
+}
+
 export function buildReviewBrief(opts: {
   skillDir: string;
   implBriefPath: string;
   replyPath?: string;
   scope: string;
   extraFilePath?: string;
+  priorReview?: PriorReviewContext;
   outPath: string;
 }): string {
   const implAbs = path.resolve(opts.implBriefPath);
@@ -174,21 +184,56 @@ export function buildReviewBrief(opts: {
     "# Adversarial Cold-Read Review (read-only: do not modify any files)",
     `Under review: ${title}`,
     `Scope: ${opts.scope}`,
-    "",
-    "Do your best to find concrete reasons to REJECT the current change.",
+  ];
+
+  if (opts.priorReview) {
+    const pr = opts.priorReview;
+    sections.push(
+      `Follow-up round: Review Round #${pr.round + 1} (prior round #${pr.round}: \`${pr.attemptId}\`)`,
+    );
+    if (pr.reviewedHead && pr.currentHead && pr.reviewedHead !== pr.currentHead) {
+      sections.push(
+        `Fix delta since Round #${pr.round}: inspect \`git diff ${pr.reviewedHead} ${pr.currentHead}\` (plus any uncommitted working-tree edits via \`git diff ${pr.currentHead}\`).`,
+      );
+    }
+    sections.push(
+      "",
+      "This is a follow-up review. Focus on: (1) verifying whether every realistic blocker/major finding and reproduction from the prior review below is genuinely fixed, and (2) checking regressions introduced within the current fix scope. Do NOT re-audit unrelated unchanged areas or invent speculative new nits.",
+    );
+  } else {
+    sections.push("", "Do your best to find concrete reasons to REJECT the current change.");
+  }
+
+  sections.push(
     "Output an issue list by severity (blocker / major / minor); if none, state explicitly \"no blockers found\".",
     "Only report TRUE issues reachable in realistic usage: before listing one, confirm the triggering input/state actually occurs in normal use. Do NOT report speculative extreme-edge-case findings, synthetic lock-pause/reflection micro-races, or over-defensive hardening nits.",
     "Verify with evidence against REAL project seams (standalone compiler or targeted test runs writing temporary files ONLY under `$TMPDIR`), never against stubs and never via shared build daemons (such as Gradle) that contend with host gates. Re-run every reproduction named in the brief. Expected outputs regenerated from the implementation under review are not evidence of correctness.",
     verdictInstruction,
     "",
     `This review brief and referenced briefs live OUTSIDE the repo at absolute paths under \`${briefsDir}/\`; read them by absolute path.`,
-  ];
+  );
 
   if (reviewerProtocol) {
     sections.push("", "## Standing Reviewer Protocol (`agents/reviewer/SKILL.md`)", "", reviewerProtocol);
   }
 
-  sections.push("", "## Original Task Brief", `(\`${implAbs}\`)`, "", implText.trim());
+  if (opts.priorReview && opts.priorReview.replyText.trim()) {
+    const pr = opts.priorReview;
+    const maxBytes = 32_768;
+    const body =
+      pr.replyText.length > maxBytes
+        ? `${pr.replyText.slice(0, maxBytes)}\n\n...(truncated; read full prior report at \`${pr.replyPath}\`)`
+        : pr.replyText.trim();
+    sections.push(
+      "",
+      `## Prior Review Round #${pr.round} Findings & Reproductions (verify each open item)`,
+      `(\`${pr.replyPath}\`)`,
+      "",
+      body,
+    );
+  }
+
+  sections.push("", "## Original Task / Fix Brief", `(\`${implAbs}\`)`, "", implText.trim());
 
   if (replyText && replyAbs) {
     sections.push(
