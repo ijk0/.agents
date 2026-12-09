@@ -4,8 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { main } from "../src/cli.ts";
 
-// Always resolve through symlinks (~/.local/bin/arb or ~/.agents/skills/arb/bin/arb)
-// so relative lookups to src/sandbox/ro-probe.sb and ../../agents/reviewer/SKILL.md succeed.
+// Resolve through symlinks (~/.local/bin/arb or ~/.agents/skills/arb/bin/arb)
+// so relative lookups to ../../agents/reviewer/SKILL.md succeed.
 export const ARB_BIN_REALPATH = fs.realpathSync(fileURLToPath(import.meta.url));
 export const ARB_SKILL_DIR = path.dirname(path.dirname(ARB_BIN_REALPATH));
 

@@ -1,8 +1,8 @@
 interface:
   display_name: "Arbiter (arb)"
-  short_description: "Delegate repository tasks and verify important changes"
+  short_description: "Fable-GPT multi-engine orchestration: Codex sol/astra workers, host gates, and bounded 2-round reviews"
   brand_color: "#1F6FEB"
-  default_prompt: "Use $arb to choose a workflow for this repository task and carry it through to the requested result."
+  default_prompt: "Use $arb to orchestrate this repository task: keep the host lean, delegate heavy coding/reviews to Codex workers, verify with host gates, and converge within 2 review rounds."
 
 policy:
   allow_implicit_invocation: true

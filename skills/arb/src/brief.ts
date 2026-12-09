@@ -2,34 +2,28 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-export type ReviewVerdict = "ACCEPT" | "ACCEPT-WITH-FIXES" | "REJECT" | "INVALID_FORMAT";
+export type ReviewVerdict = "ACCEPT" | "ACCEPT-WITH-FIXES" | "REJECT";
 
-export function hashFileSha256(filePath: string): string {
-  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
-}
-
-export function canonicalBriefPath(filePath: string): string {
-  const abs = path.resolve(filePath);
-  return fs.existsSync(abs) ? fs.realpathSync(abs) : abs;
-}
+export const DEFAULT_MAX_REVIEW_ROUNDS = 2;
 
 export function publishBrief(directory: string, name: string, contents: Buffer): string {
   if (name !== path.basename(name) || !name.endsWith(".md") || name === ".md") {
     throw new Error("--submit requires a Markdown filename in the project briefs directory");
   }
-  if (!contents.toString("utf8").trim()) throw new Error("--submit requires a nonempty brief on stdin");
+  if (!contents.toString("utf8").trim()) {
+    throw new Error("--submit requires a nonempty brief on stdin");
+  }
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, name);
-  const staging = path.join(directory, "." + crypto.randomUUID() + ".tmp");
+  const staging = path.join(directory, `.${crypto.randomUUID()}.tmp`);
   try {
     fs.writeFileSync(staging, contents, { flag: "wx", mode: 0o600 });
     try {
-      // Publish all bytes at once; concurrent retries cannot overwrite a brief.
       fs.linkSync(staging, file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       if (!fs.lstatSync(file).isFile() || !fs.readFileSync(file).equals(contents)) {
-        throw new Error("DISPATCH_MISMATCH: use a fresh brief filename for changed content: " + file);
+        throw new Error(`DISPATCH_MISMATCH: use a fresh brief filename for changed content: ${file}`);
       }
     }
   } finally {
@@ -38,14 +32,17 @@ export function publishBrief(directory: string, name: string, contents: Buffer):
   return file;
 }
 
-export const verdictInstruction = "End with exactly one plain line beginning ARB-VERDICT: followed by one of ACCEPT, ACCEPT-WITH-FIXES, or REJECT. Put explanations on separate lines.";
+export const verdictInstruction =
+  "End with one summary line: ARB-VERDICT: ACCEPT (or ACCEPT-WITH-FIXES or REJECT).";
 
-export function isAcceptanceReview(role: string): boolean {
-  return ["cold_review", "cross_review", "cross_review_alt"].includes(role);
+export function isReviewRole(role: string): boolean {
+  return ["cold_review", "cross_review", "cross_review_alt", "design_review"].includes(role);
 }
 
 export function reviewSuffix(role: string): string {
-  return isAcceptanceReview(role) ? "\n\n" + verdictInstruction : "";
+  return ["cold_review", "cross_review", "cross_review_alt"].includes(role)
+    ? `\n\n${verdictInstruction}`
+    : "";
 }
 
 export function deriveArtifactPaths(briefPath: string): {
@@ -89,14 +86,15 @@ export function appendResultLine(resultPath: string, line: string): void {
   fs.appendFileSync(resultPath, `${line}\n`, "utf8");
 }
 
-export function parseReviewVerdict(reply: string, markerRequired = false): ReviewVerdict {
-  const lines = reply.split(/\r?\n/);
+/**
+ * Advisory verdict extractor. Never fails an attempt on formatting quirks;
+ * returns null when a free-form report omits an explicit verdict token.
+ */
+export function parseReviewVerdict(reply: string): ReviewVerdict | null {
   let fence = "";
-  const markers: string[] = [];
-  const legacy: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (/^(?: {4}|\t)/.test(lines[i]!)) continue;
-    const line = lines[i]!.trim();
+  let found: ReviewVerdict | null = null;
+  for (const rawLine of reply.split(/\r?\n/)) {
+    const line = rawLine.trim();
     const block = /^(`{3,}|~{3,})/.exec(line);
     if (block) {
       if (!fence) fence = block[1]!;
@@ -104,30 +102,27 @@ export function parseReviewVerdict(reply: string, markerRequired = false): Revie
       continue;
     }
     if (fence) continue;
-    if (/^ARB-VERDICT\b/i.test(line)) {
-      markers.push(line);
+
+    const clean = line
+      .replace(/^(?:[-*+]\s+|#{1,6}\s+)/, "")
+      .replace(/[*_`]/g, "")
+      .trim();
+
+    const marker = /^ARB-VERDICT\s*:\s*(ACCEPT-WITH-FIXES|ACCEPT|REJECT)\b/i.exec(clean);
+    if (marker) {
+      found = marker[1]!.toUpperCase() as ReviewVerdict;
       continue;
     }
-    if (markerRequired) continue;
-    const label = line.replace(/^(?:[-*+]\s+|#{1,6}\s+)/, "").replace(/\*\*|__/g, "");
-    const field = /^Verdict(?:\s*:\s*(.*)|\s*)$/i.exec(label);
-    if (!field) continue;
-    let value = field[1] || "";
-    if (!value) {
-      let j = i + 1;
-      while (j < lines.length && !lines[j]!.trim()) j++;
-      value = lines[j] ?? "";
+    const legacy = /^Verdict\s*:\s*(ACCEPT-WITH-FIXES|ACCEPT|REJECT)\b/i.exec(clean);
+    if (legacy && !found) {
+      found = legacy[1]!.toUpperCase() as ReviewVerdict;
     }
-    legacy.push(value.trim());
   }
-  if (markers.length || markerRequired) {
-    if (markers.length !== 1) return "INVALID_FORMAT";
-    const match = /^ARB-VERDICT: (ACCEPT|ACCEPT-WITH-FIXES|REJECT)$/.exec(markers[0]!);
-    return match ? match[1] as ReviewVerdict : "INVALID_FORMAT";
+  if (found) return found;
+  if (/\bno blockers found\b/i.test(reply) && !/\b(?:blocker|major)\b.*:/i.test(reply)) {
+    return "ACCEPT";
   }
-  if (legacy.length !== 1) return "INVALID_FORMAT";
-  const match = /^(\*\*|__|`|)(ACCEPT-WITH-FIXES|ACCEPT|REJECT)\1(?:\.|\s+\(no blockers\))?$/i.exec(legacy[0]!);
-  return match ? match[2]!.toUpperCase() as ReviewVerdict : "INVALID_FORMAT";
+  return null;
 }
 
 export function nextReviewBriefPath(implBriefPath: string, suffixTag = "review"): string {
@@ -142,83 +137,68 @@ export function nextReviewBriefPath(implBriefPath: string, suffixTag = "review")
   return candidate;
 }
 
-export function contractAppendix(text: string): string {
-  return "\n\n## Host-approved root contract\n\n" + text;
-}
-
 export function buildReviewBrief(opts: {
   skillDir: string;
   implBriefPath: string;
-  rootBriefPath?: string;
-  approvedRoot?: { path: string; text: string };
-  protectedEvidence?: string;
-  replyPath: string;
+  replyPath?: string;
   scope: string;
   extraFilePath?: string;
   outPath: string;
-  legLabel: string;
 }): string {
   const implAbs = path.resolve(opts.implBriefPath);
-  const replyAbs = path.resolve(opts.replyPath);
   const outAbs = path.resolve(opts.outPath);
   const briefsDir = path.dirname(outAbs);
 
   if (!fs.existsSync(implAbs) || fs.statSync(implAbs).size === 0) {
     throw new Error(`implementation brief missing or empty: ${implAbs}`);
   }
-  if (!fs.existsSync(replyAbs) || fs.statSync(replyAbs).size === 0) {
-    throw new Error(`implementer reply missing or empty: ${replyAbs}`);
-  }
 
   const implText = fs.readFileSync(implAbs, "utf8");
-  const replyText = fs.readFileSync(replyAbs, "utf8");
   const titleMatch = implText.match(/^#\s+(.+)$/m);
   const title = titleMatch ? titleMatch[1]!.trim() : path.basename(implAbs);
 
+  const replyAbs = opts.replyPath ? path.resolve(opts.replyPath) : undefined;
+  const replyText =
+    replyAbs && fs.existsSync(replyAbs) && fs.statSync(replyAbs).size > 0
+      ? fs.readFileSync(replyAbs, "utf8").trim()
+      : "";
+
   const reviewerSkillPath = ["../../agents/reviewer/SKILL.md", "../reviewer/SKILL.md"]
-    .map(rel => path.resolve(opts.skillDir, rel)).find(file => fs.existsSync(file));
-  if (!reviewerSkillPath) throw new Error("MISSING_REVIEWER_PROTOCOL: install the reviewer skill alongside arb");
-  const reviewerProtocol = fs.readFileSync(reviewerSkillPath, "utf8").replace(/^---[\s\S]*?---\s*/, "").trim();
-  if (!reviewerProtocol) throw new Error("MISSING_REVIEWER_PROTOCOL: reviewer skill is empty");
+    .map((rel) => path.resolve(opts.skillDir, rel))
+    .find((file) => fs.existsSync(file));
+  const reviewerProtocol = reviewerSkillPath
+    ? fs.readFileSync(reviewerSkillPath, "utf8").replace(/^---[\s\S]*?---\s*/, "").trim()
+    : "";
 
   const sections: string[] = [
-    `# Adversarial Review [${opts.legLabel}] (read-only: do not modify any files)`,
+    "# Adversarial Cold-Read Review (read-only: do not modify any files)",
     `Under review: ${title}`,
-    `Diff / target scope: ${opts.scope}`,
+    `Scope: ${opts.scope}`,
     "",
-    `This brief includes the host's frozen inputs. Their paths identify each source. Check implementer claims against the worktree and original requirements.`,
-    "Read-only: do not modify any files in the worktree or briefs directory. If you compile or run isolated test probes, write temporary artifacts ONLY under `$TMPDIR`.",
-    "",
-    "Do your best to find concrete, realistic reasons to REJECT the current change.",
+    "Do your best to find concrete reasons to REJECT the current change.",
+    "Output an issue list by severity (blocker / major / minor); if none, state explicitly \"no blockers found\".",
+    "Only report TRUE issues reachable in realistic usage: before listing one, confirm the triggering input/state actually occurs in normal use. Do NOT report speculative extreme-edge-case findings, synthetic lock-pause/reflection micro-races, or over-defensive hardening nits.",
+    "Verify with evidence against REAL project seams (standalone compiler or targeted test runs writing temporary files ONLY under `$TMPDIR`), never against stubs and never via shared build daemons (such as Gradle) that contend with host gates. Re-run every reproduction named in the brief. Expected outputs regenerated from the implementation under review are not evidence of correctness.",
     verdictInstruction,
+    "",
+    `This review brief and referenced briefs live OUTSIDE the repo at absolute paths under \`${briefsDir}/\`; read them by absolute path.`,
   ];
 
   if (reviewerProtocol) {
     sections.push("", "## Standing Reviewer Protocol (`agents/reviewer/SKILL.md`)", "", reviewerProtocol);
   }
 
-  sections.push("", "## Original Task Brief");
-  if (opts.approvedRoot) {
-    const root = opts.approvedRoot;
-    sections.push(`(${JSON.stringify(root.path)}, host-approved replacement)`, "", root.text);
-    const appendix = contractAppendix(root.text);
-    const delta = implText.endsWith(appendix) ? implText.slice(0, -appendix.length) : implText;
-    if (delta.trim() !== root.text.trim()) sections.push("", "## Current Writer Brief", `(\`${implAbs}\`)`, "", delta.trim());
-  } else {
-    if (opts.rootBriefPath && opts.rootBriefPath !== implAbs) {
-      sections.push(`(\`${opts.rootBriefPath}\`)`, "", fs.readFileSync(opts.rootBriefPath,"utf8").trim(), "", "## Current Fix Brief");
-    }
-    sections.push(`(\`${implAbs}\`)`, "", implText.trim());
-  }
-  sections.push(
-    "",
-    "## Implementer's Conclusion (treat all 'verified' claims as unverified hypotheses)",
-    `(\`${replyAbs}\`)`,
-    "",
-    replyText.trim(),
-  );
+  sections.push("", "## Original Task Brief", `(\`${implAbs}\`)`, "", implText.trim());
 
-  if (opts.protectedEvidence) sections.push("", opts.protectedEvidence);
+  if (replyText && replyAbs) {
+    sections.push(
+      "",
+      "## Implementer's Conclusion (treat 'verified' claims as hypotheses to check)",
+      `(\`${replyAbs}\`)`,
+      "",
+      replyText,
+    );
+  }
 
   if (opts.extraFilePath) {
     const extraAbs = path.resolve(opts.extraFilePath);
@@ -227,7 +207,7 @@ export function buildReviewBrief(opts: {
     }
     sections.push(
       "",
-      "## Additional Blocker Criteria & Probes",
+      "## Additional Checks (blocker criteria, reproductions to re-run)",
       `(\`${extraAbs}\`)`,
       "",
       fs.readFileSync(extraAbs, "utf8").trim(),

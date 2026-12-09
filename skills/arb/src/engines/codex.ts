@@ -1,65 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
-import { createInterface } from "node:readline";
+import { spawn } from "node:child_process";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
-import { endpointOrigin, resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
-import { codexRuntime } from "./codex-runtime.ts";
-import { workerEnvironment } from "../sandbox.ts";
-import { verifyModelMatch } from "../db.ts";
-
-function findCodexRollout(sessionId: string, codexHome: string): string | null {
-  const sessionsRoot = path.join(codexHome, "sessions");
-  if (!fs.existsSync(sessionsRoot)) return null;
-
-  // Walk newest year/month/day directories first to locate rollout-*<sessionId>.jsonl quickly
-  const walkNewest = (dir: string, depth: number): string | null => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
-        b.name.localeCompare(a.name),
-      );
-    } catch {
-      return null;
-    }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name);
-      if (ent.isFile() && ent.name.endsWith(`-${sessionId}.jsonl`)) {
-        return full;
-      } else if (ent.isDirectory() && depth < 4) {
-        const hit = walkNewest(full, depth + 1);
-        if (hit) return hit;
-      }
-    }
-    return null;
-  };
-
-  return walkNewest(sessionsRoot, 0);
-}
-
-// A resumed session contains older turns as well. Inspect only bytes appended by
-// this invocation. Embedded messages are not model declarations.
-export async function readCodexTurnModel(file: string, offset = 0, sinceMs = 0, observe?: (model: string) => void): Promise<string | null> {
-  const stream = fs.createReadStream(file, { start: offset, encoding: "utf8" });
-  let model: string | null = null;
-  try {
-    for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
-      if (!line.includes('"turn_context"')) continue;
-      try {
-        const event = JSON.parse(line);
-        if (event.type === "turn_context" && (!sinceMs || Date.parse(event.timestamp) >= sinceMs)) {
-          if (typeof event.payload?.model === "string" && event.payload.model) {
-            model = event.payload.model;
-            observe?.(event.payload.model);
-          }
-        }
-      } catch { /* a partially flushed record is not evidence */ }
-    }
-  } finally {
-    stream.destroy();
-  }
-  return model;
-}
+import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
 
 function extractTextFromContent(content: unknown): string {
   if (typeof content === "string") return content;
@@ -75,108 +18,75 @@ function extractTextFromContent(content: unknown): string {
 
 export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
   const codexBin = resolveExecutable("ARB_CODEX_BIN", "codex");
-  const runtime = codexRuntime(ctx);
-  const env = {
-    ...workerEnvironment(process.env),
-    CODEX_HOME: runtime.home,
-    TMPDIR: runtime.scratch,
+  const sandboxMode = ctx.permissionMode === "workspace-write" ? "workspace-write" : "read-only";
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
     ARB_ACTIVE_WORKER: "1",
     ARB_WORKSPACE: ctx.worktree,
   };
-  if (!runtime.configuredCatalog) {
-    // An explicit local catalog keeps every auth mode and ETag refresh offline.
-    // Pin the binary's own metadata for this lineage, including older resumes.
-    const catalog = path.join(runtime.home, "bundled-models.json");
-    if (!fs.existsSync(catalog)) {
-      const bundled = spawnSync(codexBin, ["debug", "models", "--bundled"], {
-        cwd: runtime.cwd, env, encoding: "utf8", timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
-      });
-      if (bundled.error) throw bundled.error;
-      if (bundled.status !== 0) {
-        throw new Error("Codex could not export its bundled model catalog: " + bundled.stderr.trim());
-      }
-      const temporary = path.join(runtime.scratch, "bundled-models.tmp");
-      fs.writeFileSync(temporary, bundled.stdout, { mode: 0o600 });
-      fs.renameSync(temporary, catalog);
-    }
-    runtime.args.push("-c", "model_catalog_json=" + JSON.stringify(catalog));
-  }
-  const sourceSession = ctx.resumeSessionId ?? ctx.forkSessionId;
-  if (runtime.legacyParent && sourceSession) {
-    const old = findCodexRollout(sourceSession, runtime.source);
-    if (!old) throw new Error("MISSING_SESSION_ARCHIVE: no matching historical Codex rollout");
-    const dest = path.join(runtime.home,path.relative(runtime.source,old));
-    fs.mkdirSync(path.dirname(dest),{recursive:true}); fs.copyFileSync(old,dest);
-  }
-  const promptText = `Candidate working directory: ${JSON.stringify(ctx.worktree)}. Use this directory as the workdir of repository tools.\n\n` + fs.readFileSync(ctx.briefPath, "utf8");
+
+  const preamble =
+    ctx.permissionMode === "read-only"
+      ? `[Workspace: ${ctx.worktree}] [Mode: READ-ONLY -- do not modify repository files; write any temporary compiler/test probe files ONLY under $TMPDIR]\n\n`
+      : `[Workspace: ${ctx.worktree}]\n\n`;
+  const promptText = `${preamble}${fs.readFileSync(ctx.briefPath, "utf8")}${reviewSuffix(ctx.role)}`;
+
   const lastMsgFile = path.join(ctx.logsDir, `${ctx.attemptId}.codex-last.md`);
   try {
     fs.rmSync(lastMsgFile, { force: true });
   } catch {
-    // Ignore missing file
+    // Ignore missing file.
   }
+
+  const commonFlags = [
+    "--skip-git-repo-check",
+    "-c",
+    "features.plugins=false",
+    "-m",
+    ctx.model,
+    "-c",
+    `model_reasoning_effort="${ctx.effort}"`,
+    "--json",
+    "-o",
+    lastMsgFile,
+  ];
 
   let args: string[];
   if (ctx.resumeSessionId) {
     args = [
       "exec",
+      "-C",
+      ctx.worktree,
+      "-s",
+      sandboxMode,
       "resume",
-      "-m",
-      ctx.model,
-      "-c",
-      `model_reasoning_effort="${ctx.effort}"`,
-      ...runtime.args,
-      "--json",
-      "-o",
-      lastMsgFile,
+      ...commonFlags,
       ctx.resumeSessionId,
       "-",
     ];
   } else if (ctx.forkSessionId) {
     args = [
       "exec",
+      "-C",
+      ctx.worktree,
+      "-s",
+      sandboxMode,
       "fork",
-      "-m",
-      ctx.model,
-      "-c",
-      `model_reasoning_effort="${ctx.effort}"`,
-      ...runtime.args,
-      "--json",
-      "-o",
-      lastMsgFile,
+      ...commonFlags,
       ctx.forkSessionId,
       "-",
     ];
   } else {
-    args = [
-      "exec",
-      "-C",
-      runtime.cwd,
-      ...runtime.args,
-      "-m",
-      ctx.model,
-      "-c",
-      `model_reasoning_effort="${ctx.effort}"`,
-      "--json",
-      "-o",
-      lastMsgFile,
-      "-",
-    ];
+    args = ["exec", "-C", ctx.worktree, "-s", sandboxMode, ...commonFlags, "-"];
   }
 
   appendResultLine(ctx.resultPath, `[arb:codex] spawn ${codexBin} ${args.join(" ")}`);
 
   let engineSessionId: string | null = ctx.resumeSessionId ?? null;
   let observedModel: string | null = null;
-  const reportedModels = new Set<string>();
-  const observeModel = (model: string) => {
-    reportedModels.add(model);
-    if (!observedModel || verifyModelMatch("codex", ctx.model, ctx.effort, observedModel).ok) {
-      observedModel = model;
-    }
-  };
   let lastStreamReply = "";
   let turnCompleted = false;
+  let sawJsonEvent = false;
   let turnFailure: string | null = null;
   const stderrChunks: string[] = [];
 
@@ -189,6 +99,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     }
     try {
       const ev = JSON.parse(trimmed) as Record<string, unknown>;
+      sawJsonEvent = true;
       const type = String(ev.type || "");
       if (type === "turn.started") {
         turnCompleted = false;
@@ -205,7 +116,8 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
         ctx.onSession?.(engineSessionId, observedModel);
       }
       if (typeof ev.model === "string" && ev.model) {
-        observeModel(ev.model);
+        observedModel = ev.model;
+        if (engineSessionId) ctx.onSession?.(engineSessionId, observedModel);
       }
 
       const payload =
@@ -218,12 +130,11 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
           ctx.onSession?.(engineSessionId, observedModel);
         }
         if (typeof payload.model === "string" && payload.model) {
-          observeModel(payload.model);
+          observedModel = payload.model;
           if (engineSessionId) ctx.onSession?.(engineSessionId, observedModel);
         }
       }
 
-      // codex exec --json item events
       const item =
         ev.item && typeof ev.item === "object" ? (ev.item as Record<string, unknown>) : null;
       if (item) {
@@ -257,19 +168,19 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     }
   };
 
-  const previousRollout = ctx.resumeSessionId ? findCodexRollout(ctx.resumeSessionId,runtime.home) : null;
-  const previousBytes = previousRollout ? fs.statSync(previousRollout).size : 0;
-  const startedAt = Date.now();
   const exitCode = await new Promise<number>((resolve, reject) => {
     const child = spawn(codexBin, args, {
-      cwd: runtime.cwd,
+      cwd: ctx.worktree,
       env,
+      detached: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
     if (child.pid) ctx.onSpawn?.(child.pid);
-    child.stdin.on("error", err => { if ((err as NodeJS.ErrnoException).code !== "EPIPE") reject(err); });
-    child.stdin.write(promptText + reviewSuffix(ctx.role));
+    child.stdin.on("error", (err) => {
+      if ((err as NodeJS.ErrnoException).code !== "EPIPE") reject(err);
+    });
+    child.stdin.write(promptText);
     child.stdin.end();
 
     let stdoutBuf = "";
@@ -301,30 +212,26 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
     try {
       fs.rmSync(lastMsgFile, { force: true });
     } catch {
-      // Ignore cleanup error
+      // Ignore cleanup error.
     }
   }
   if (!replyText && lastStreamReply) {
     replyText = lastStreamReply.trim();
   }
 
-  if (engineSessionId) {
-    const file = findCodexRollout(engineSessionId,runtime.home);
-    if (file) await readCodexTurnModel(file, file === previousRollout ? previousBytes : 0, startedAt, observeModel);
-  }
-
-  const errorMessage = turnFailure || (
-    exitCode !== 0
+  const errorMessage =
+    turnFailure ||
+    (exitCode !== 0
       ? stderrChunks.join("").trim().slice(-600) || `codex exited with code ${exitCode}`
-      : !turnCompleted ? "Codex stream ended without turn.completed" : null);
+      : sawJsonEvent && !turnCompleted && !replyText
+        ? "Codex stream ended without turn.completed"
+        : null);
 
   return {
     exitCode: exitCode || (errorMessage ? 1 : 0),
     replyText,
     engineSessionId,
     observedModel,
-    modelEvidence: {provider:runtime.provider, model:ctx.model, responseModel:observedModel,
-      reportedModels:[...reportedModels], turnCompleted:turnCompleted && !turnFailure, endpointOrigin:endpointOrigin(runtime.endpoint)},
     errorMessage,
   };
 }

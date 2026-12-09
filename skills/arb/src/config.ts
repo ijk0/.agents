@@ -33,8 +33,8 @@ export class ConfigValidationError extends Error {
   }
 }
 
-// Empirically verified on antigravity-cli 1.4.1 (`agy models` + live -p probes):
-// Opus 5.5, Sonnet 5.5, Carbon, Argon, Flash 3.8 support ONLY low|medium|high.
+// Empirically verified on antigravity-cli 1.4+:
+// Opus 5.5, Sonnet 5.5, Carbon, Argon, Flash 3.8 support low|medium|high.
 // Neon and Hydrogen support low|medium|high|xhigh.
 export const AGY_MODEL_EFFORTS: Record<string, readonly string[]> = {
   "claude-opus-5-5": ["low", "medium", "high"],
@@ -52,22 +52,22 @@ export const CLAUDE_ALLOWED_EFFORTS = ["low", "medium", "high", "xhigh", "max"] 
 export const PI_ALLOWED_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export const ROUTE_PRESETS: Record<string, string> = {
-  // OpenAI Codex CLI (`sol` + `astra` full tier coverage across all roles)
+  // OpenAI Codex CLI (`sol` for implementation/fixes, `astra` for read-only/reviews)
   "codex-sol-max": "codex:gpt-6.2-sol@max",
   "codex-sol-xhigh": "codex:gpt-6.2-sol@xhigh",
   "codex-sol-high": "codex:gpt-6.2-sol@high",
   "codex-astra-max": "codex:gpt-6.2-astra@max",
   "codex-astra-xhigh": "codex:gpt-6.2-astra@xhigh",
   "codex-astra-high": "codex:gpt-6.2-astra@high",
-  // Official Claude Code CLI (true `max` effort)
+  // Official Claude Code CLI
   "claude-sonnet-max": "claude:claude-sonnet-5-5@max",
   "claude-opus-max": "claude:claude-opus-5-5@max",
-  // Antigravity CLI (`agy`: Gemini 4 primary; ONLY `agy-sonnet-high` kept as Claude backup)
+  // Antigravity CLI (`agy`)
   "agy-carbon-high": "agy:gemini-4-carbon-high",
   "agy-neon-xhigh": "agy:gemini-4-neon-xhigh",
   "agy-hydrogen-xhigh": "agy:gemini-4-hydrogen-xhigh",
   "agy-sonnet-high": "agy:claude-sonnet-5-5-high",
-  // Pi CLI (backup & third-party relays; DeepSeek kept strictly as backup)
+  // Pi CLI (backup & third-party relays)
   "pi-sol-max": "pi:openai/gpt-6.2-sol@max",
   "pi-astra-max": "pi:openai/gpt-6.2-astra@max",
   "pi-astra-xhigh": "pi:openai/gpt-6.2-astra@xhigh",
@@ -86,38 +86,43 @@ export const KNOWN_ROLES = [
   "design_review",
   "cold_review",
   "cross_review",
-  "cross_review_alt",
 ] as const;
 
 export type KnownRole = (typeof KNOWN_ROLES)[number];
 
-// Every sub-function has a canonical Codex (`gpt-6.2-sol` / `gpt-6.2-astra`) route
-// reachable via `--codex` or `arb set role <role> codex`.
 export const ROLE_CODEX_ROUTES: Record<KnownRole, string> = {
   implement: "codex-sol-max",
   implement_fast: "codex-sol-high",
   debug: "codex-astra-max",
   debug_fix: "codex-sol-max",
   explore: "codex-astra-xhigh",
-  audit: "codex-astra-max",
+  audit: "codex-astra-xhigh",
   design_review: "codex-astra-max",
   cold_review: "codex-astra-xhigh",
   cross_review: "codex-astra-max",
-  cross_review_alt: "codex-astra-max",
 };
 
 export const ROLE_BACKUPS: Record<KnownRole, readonly string[]> = {
-  implement: ["agy-neon-xhigh", "claude-sonnet-max", "pi-sol-max", "pi-deepseek-flash"],
-  implement_fast: ["codex-sol-high", "agy-hydrogen-xhigh", "pi-deepseek-flash"],
-  debug: ["codex-astra-max", "codex-sol-max", "agy-sonnet-high", "pi-sonnet-max", "pi-deepseek-flash"],
-  debug_fix: ["codex-sol-max", "agy-sonnet-high", "pi-sonnet-max", "pi-deepseek-flash"],
+  implement: ["claude-sonnet-max", "agy-neon-xhigh", "pi-sol-max", "pi-deepseek-flash"],
+  implement_fast: ["agy-neon-xhigh", "agy-hydrogen-xhigh", "pi-deepseek-flash"],
+  debug: ["codex-sol-max", "claude-sonnet-max", "agy-neon-xhigh", "pi-deepseek-flash"],
+  debug_fix: ["claude-sonnet-max", "agy-neon-xhigh", "pi-sol-max", "pi-deepseek-flash"],
   explore: ["agy-neon-xhigh", "pi-astra-xhigh", "pi-deepseek-flash"],
-  audit: ["codex-astra-max", "claude-opus-max", "pi-deepseek-flash"],
-  design_review: ["agy-carbon-high", "claude-sonnet-max", "agy-sonnet-high"],
-  cold_review: ["codex-sol-max", "agy-carbon-high", "pi-deepseek-flash"],
-  cross_review: ["agy-carbon-high", "agy-sonnet-high", "pi-sonnet-max", "codex-astra-max", "pi-deepseek-flash"],
-  cross_review_alt: ["codex-astra-max", "agy-sonnet-high", "pi-deepseek-flash"],
+  audit: ["codex-astra-max", "claude-opus-max", "agy-carbon-high", "pi-deepseek-flash"],
+  design_review: ["claude-sonnet-max", "agy-carbon-high", "agy-sonnet-high"],
+  cold_review: ["codex-sol-max", "claude-sonnet-max", "agy-carbon-high"],
+  cross_review: ["claude-sonnet-max", "agy-carbon-high", "agy-sonnet-high", "pi-sonnet-max"],
 };
+
+const READONLY_ROLES = new Set([
+  "design_review",
+  "cold_review",
+  "cross_review",
+  "cross_review_alt",
+  "explore",
+  "audit",
+  "debug",
+]);
 
 export function getArbHome(): string {
   return path.resolve(process.env.ARB_HOME || path.join(os.homedir(), ".arb"));
@@ -219,18 +224,7 @@ export function validateRoleRoute(roleName: string, route: RoleRoute): RoleRoute
   if (!["read-only", "workspace-write"].includes(route.sandbox)) {
     throw new ConfigValidationError(`role "${roleName}": invalid sandbox "${route.sandbox}"`);
   }
-  if (
-    [
-      "design_review",
-      "cold_review",
-      "cross_review",
-      "cross_review_alt",
-      "explore",
-      "audit",
-      "debug",
-    ].includes(roleName) &&
-    route.sandbox !== "read-only"
-  ) {
+  if (READONLY_ROLES.has(roleName) && route.sandbox !== "read-only") {
     throw new ConfigValidationError(`role "${roleName}" must keep sandbox = "read-only"`);
   }
 
@@ -273,10 +267,9 @@ export function validateRoleRoute(roleName: string, route: RoleRoute): RoleRoute
     return { ...route, model: route.model.trim() };
   }
 
-  // pi engine (supports deepseek/*, openai/*, anthropic/*, or any custom relay provider/*)
   if (!route.model.includes("/")) {
     throw new ConfigValidationError(
-      `role "${roleName}": pi model "${route.model}" must include provider prefix (e.g. "deepseek/deepseek-flash", "openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-5")`,
+      `role "${roleName}": pi model "${route.model}" must include provider prefix (e.g. "openai/gpt-6.2-sol")`,
     );
   }
   if (!(PI_ALLOWED_EFFORTS as readonly string[]).includes(route.effort)) {
@@ -324,6 +317,8 @@ export function validateHostPreset(name: string, preset: HostPreset): HostPreset
   throw new ConfigValidationError(`host "${name}": unsupported cli "${String((preset as HostPreset).cli)}"`);
 }
 
+// Fable-GPT division of labor by default:
+// Codex gpt-6.2-sol@max executes writes/fixes; Codex gpt-6.2-astra@xhigh|max executes exploration/reviews.
 export function defaultConfig(): ArbConfig {
   return {
     default_host: "agy-carbon",
@@ -338,15 +333,14 @@ export function defaultConfig(): ArbConfig {
     },
     roles: {
       implement: { engine: "codex", model: "gpt-6.2-sol", effort: "max", sandbox: "workspace-write" },
-      implement_fast: parseRouteShorthand("agy-neon-xhigh", "workspace-write"),
-      debug: parseRouteShorthand("agy-neon-xhigh", "read-only"),
-      debug_fix: parseRouteShorthand("agy-neon-xhigh", "workspace-write"),
+      implement_fast: { engine: "codex", model: "gpt-6.2-sol", effort: "high", sandbox: "workspace-write" },
+      debug: { engine: "codex", model: "gpt-6.2-astra", effort: "max", sandbox: "read-only" },
+      debug_fix: { engine: "codex", model: "gpt-6.2-sol", effort: "max", sandbox: "workspace-write" },
       explore: { engine: "codex", model: "gpt-6.2-astra", effort: "xhigh", sandbox: "read-only" },
-      audit: { engine: "agy", model: "gemini-4-carbon", effort: "high", sandbox: "read-only" },
+      audit: { engine: "codex", model: "gpt-6.2-astra", effort: "xhigh", sandbox: "read-only" },
       design_review: { engine: "codex", model: "gpt-6.2-astra", effort: "max", sandbox: "read-only" },
       cold_review: { engine: "codex", model: "gpt-6.2-astra", effort: "xhigh", sandbox: "read-only" },
-      cross_review: parseRouteShorthand("agy-neon-xhigh", "read-only"),
-      cross_review_alt: parseRouteShorthand("agy-carbon-high", "read-only"),
+      cross_review: parseRouteShorthand("claude-sonnet-max", "read-only"),
     },
   };
 }
