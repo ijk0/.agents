@@ -1102,7 +1102,7 @@ async function cmdGate(
 
   const db = new ArbDatabase();
   try {
-    const { gate, summaryLines } = await runHostGate({
+    const { gate, summaryLines, interrupted } = await runHostGate({
       db,
       taskId,
       worktree,
@@ -1126,6 +1126,7 @@ async function cmdGate(
       }
     }
 
+    if (interrupted) return gate.exit_code!;
     return gate.status === "passed" ? 0 : gate.exit_code === 124 ? 124 : 1;
   } finally {
     db.close();

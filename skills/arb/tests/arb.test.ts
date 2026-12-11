@@ -4,6 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ArbDatabase, type GateRecord } from "../src/db.ts";
 
 const SKILL_DIR = path.resolve(import.meta.dir, "..");
 const ARB_BIN = path.join(SKILL_DIR, "bin", "arb");
@@ -562,6 +563,7 @@ describe("arb streamlined Fable-GPT orchestration", () => {
     expect(lockedGate.status).toBe(1);
     expect(lockedGate.stderr).toContain("GATE_LOCKED");
     slowGate.kill("SIGTERM");
+    await new Promise<void>((resolve) => slowGate.once("exit", () => resolve()));
   });
 
   test("quota, hooks, --fallback-codex, handoff, and legacy state.db compatibility work seamlessly", () => {
@@ -807,4 +809,588 @@ if (outIdx >= 0) fs.writeFileSync(args[outIdx + 1], reply, "utf8");
     expect(data.gate.tree_hash).toBe(commitB);
     expect(data.gate.error_message).toContain("HEAD_CHANGED");
   });
+});
+
+describe("gate process groups", () => {
+  type LockRow = {
+    worktree: string;
+    lock_kind: "gate" | "write";
+    owner_id: string;
+    pid: number;
+    pgid: number | null;
+  };
+  type GateChild = Bun.Subprocess<"ignore", "pipe", "pipe">;
+  type ReadLock = () => LockRow | undefined;
+
+  const testTimeout = 12_000;
+  const dbPath = () => path.join(arbHome, "state.db");
+
+  function readState<T>(read: (db: Database) => T): T {
+    const db = new Database(dbPath(), { readonly: true });
+    try {
+      return read(db);
+    } finally {
+      db.close();
+    }
+  }
+
+  function locks(): LockRow[] {
+    return readState((db) => db.query<LockRow, []>("SELECT * FROM worktree_locks").all());
+  }
+
+  function recordedGate(gateId: string): GateRecord | null {
+    return readState((db) => db.query<GateRecord, [string]>("SELECT * FROM gates WHERE gate_id = ?").get(gateId));
+  }
+
+  async function observe<T>(description: string, sample: () => T | null | undefined | false): Promise<T> {
+    const deadline = performance.now() + 5000;
+    while (performance.now() < deadline) {
+      const value = sample();
+      if (value) return value;
+      await Bun.sleep(10);
+    }
+    throw new Error(`Timed out waiting for ${description}`);
+  }
+
+  function groupExists(pgid: number): boolean {
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return false;
+      if (code === "EPERM") return true;
+      throw err;
+    }
+  }
+
+  function fixturePid(file: string): number | null {
+    if (!fs.existsSync(file)) return null;
+    const pid = Number(fs.readFileSync(file, "utf8").trim());
+    return Number.isSafeInteger(pid) && pid > 1 ? pid : null;
+  }
+
+  function nestedRoot(): string {
+    const sub = path.join(repoDir, "sub");
+    expect(spawnSync("git", ["init", "-q", sub]).status).toBe(0);
+    return fs.realpathSync(sub);
+  }
+
+  function gateArgs(command: string[], flags: string[] = []): string[] {
+    return ["gate", "--json", ...flags, "--", ...command];
+  }
+
+  function passingGate(flags: string[] = []) {
+    return runArb(gateArgs(["/usr/bin/true"], flags));
+  }
+
+  async function withGate(
+    command: string[],
+    verify: (child: GateChild, readLock: ReadLock) => Promise<void>,
+    options: { flags?: string[]; holdFile?: string; groupFile?: string; preload?: string } = {},
+  ): Promise<void> {
+    new ArbDatabase(arbHome).close();
+    const preloadArgs = options.preload ? ["--preload", options.preload] : [];
+    const child = Bun.spawn([process.execPath, ...preloadArgs, ARB_BIN, ...gateArgs(command, options.flags)], {
+      cwd: repoDir,
+      env: arbEnv(options.holdFile ? { ARB_TEST_GATE_HOLD_FILE: options.holdFile } : undefined),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    let pgid: number | null = null;
+    const readLock = () => {
+      const lock = locks().find((row) => row.lock_kind === "gate" && row.pid === child.pid);
+      pgid = lock?.pgid ?? pgid;
+      return lock;
+    };
+    try {
+      await verify(child, readLock);
+    } finally {
+      try {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await child.exited;
+      } finally {
+        readLock();
+        const groupFile = options.groupFile ?? (options.holdFile ? `${options.holdFile}.ready` : undefined);
+        const group = pgid ?? (groupFile ? fixturePid(groupFile) : null);
+        if (group !== null) {
+          try {
+            process.kill(-group, "SIGKILL");
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+          }
+          await observe("fixture process group to exit", () => !groupExists(group));
+        }
+      }
+    }
+  }
+
+  async function finishedGate(child: GateChild, cliStatus: number): Promise<GateRecord> {
+    await observe("gate CLI to exit", () => child.exitCode !== null || child.signalCode !== null);
+    expect(await child.exited).toBe(cliStatus);
+    expect(child.signalCode).toBeNull();
+    const output = JSON.parse(await new Response(child.stdout).text()) as { gate: GateRecord };
+    return output.gate;
+  }
+
+  function heldBuild(resistTerm = false) {
+    const ready = path.join(tempRoot, "build.ready");
+    const release = path.join(tempRoot, "build.release");
+    const termAck = path.join(tempRoot, "build.term");
+    const script = [
+      ...(resistTerm ? [`trap 'printf "TERM\n" > "$3"' TERM`] : []),
+      'printf "%s\\n" "$$" > "$1"',
+      'while [ ! -e "$2" ]; do sleep 0.02; done',
+    ].join("\n");
+    return { ready, release, termAck, command: ["/bin/sh", "-c", script, "build", ready, release, termAck] };
+  }
+
+  function descendantBuild(leaderWaits: boolean, resistTerm = true) {
+    const groupFile = path.join(tempRoot, "leader.pid");
+    const descendant = heldBuild(resistTerm);
+    const script = [
+      'printf "%s\\n" "$$" > "$1"',
+      'child_ready=$2',
+      'shift 2',
+      '"$@" </dev/null >/dev/null 2>&1 &',
+      'while [ ! -s "$child_ready" ]; do sleep 0.02; done',
+      leaderWaits ? "wait" : "exit 0",
+    ].join("\n");
+    const command = ["/bin/sh", "-c", script, "leader", groupFile, descendant.ready, ...descendant.command];
+    return { groupFile, descendant, command };
+  }
+
+  function markerCommand(marker: string): string[] {
+    return ["/bin/sh", "-c", ': > "$1"', "build", marker];
+  }
+
+  test("gate lock: overlapping-root second gate is GATE_LOCKED while first runs", async () => {
+    const sub = nestedRoot();
+    const build = heldBuild();
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("build readiness", () => fixturePid(build.ready));
+      const lock = readLock()!;
+      expect(lock).toMatchObject({ worktree: fs.realpathSync(repoDir), pid: child.pid, pgid });
+      expect(lock.worktree).not.toBe(sub);
+      expect(recordedGate(lock.owner_id)?.status).toBe("running");
+      const second = passingGate(["-C", sub]);
+      expect(second.status).toBe(1);
+      expect(second.stderr).toContain("GATE_LOCKED");
+      expect(readState((db) => db.query("SELECT gate_id FROM gates").all())).toHaveLength(1);
+      fs.writeFileSync(build.release, "");
+      expect((await finishedGate(child, 0)).status).toBe("passed");
+    }, { groupFile: build.ready });
+  }, testTimeout);
+
+  test("gate launcher: command does not run before go", async () => {
+    const holdFile = path.join(tempRoot, "hold");
+    const marker = path.join(tempRoot, "ran");
+    await withGate(markerCommand(marker), async (child, readLock) => {
+      const launcher = await observe("launcher readiness", () => fixturePid(`${holdFile}.ready`));
+      const lock = readLock()!;
+      expect(lock).toMatchObject({ pid: child.pid, pgid: null });
+      expect(recordedGate(lock.owner_id)?.status).toBe("running");
+      expect(groupExists(launcher)).toBe(true);
+      expect(fs.existsSync(marker)).toBe(false);
+      fs.writeFileSync(holdFile, "");
+      expect((await finishedGate(child, 0)).status).toBe("passed");
+      expect(fs.existsSync(marker)).toBe(true);
+    }, { holdFile });
+  }, testTimeout);
+
+  test("gate lock: lock row records build pgid after bind", async () => {
+    const build = heldBuild();
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("build readiness", () => fixturePid(build.ready));
+      const lock = readLock()!;
+      expect(lock.pid).toBe(child.pid);
+      expect(lock.pgid).toBe(pgid);
+      expect(lock.pgid).not.toBe(lock.pid);
+      expect(groupExists(pgid)).toBe(true);
+      fs.writeFileSync(build.release, "");
+      expect((await finishedGate(child, 0)).gate_id).toBe(lock.owner_id);
+    }, { groupFile: build.ready });
+  }, testTimeout);
+
+  test("gate launcher: failed bind prevents command execution", async () => {
+    const holdFile = path.join(tempRoot, "hold");
+    const marker = path.join(tempRoot, "ran");
+    await withGate(markerCommand(marker), async (child, readLock) => {
+      const launcher = await observe("launcher readiness", () => fixturePid(`${holdFile}.ready`));
+      const lock = readLock()!;
+      const db = new Database(dbPath());
+      try {
+        expect(db.run("DELETE FROM worktree_locks WHERE owner_id = ?", [lock.owner_id]).changes).toBe(1);
+      } finally {
+        db.close();
+      }
+      fs.writeFileSync(holdFile, "");
+      const gate = await finishedGate(child, 1);
+      expect(gate).toMatchObject({ gate_id: lock.owner_id, status: "failed", exit_code: 1 });
+      expect(gate.error_message).toStartWith("GATE_LOCK_LOST:");
+      expect(recordedGate(lock.owner_id)).toEqual(gate);
+      expect(fs.existsSync(marker)).toBe(false);
+      expect(groupExists(launcher)).toBe(false);
+    }, { holdFile });
+  }, testTimeout);
+
+  test("gate launcher: SIGKILL before bind prevents command execution", async () => {
+    const sub = nestedRoot();
+    const holdFile = path.join(tempRoot, "hold");
+    const marker = path.join(tempRoot, "ran");
+    await withGate(markerCommand(marker), async (child, readLock) => {
+      const launcher = await observe("launcher readiness", () => fixturePid(`${holdFile}.ready`));
+      const lock = readLock()!;
+      expect(lock.pgid).toBeNull();
+      child.kill("SIGKILL");
+      await child.exited;
+      expect(child.signalCode).toBe("SIGKILL");
+      await observe("launcher to exit on EOF", () => !groupExists(launcher));
+      expect(readLock()).toEqual(lock);
+      expect(passingGate(["-C", sub]).status).toBe(0);
+      expect(readLock()).toBeUndefined();
+      expect(fs.existsSync(marker)).toBe(false);
+    }, { holdFile });
+  }, testTimeout);
+
+  test("gate launcher: interrupt after reservation prevents command execution", async () => {
+    const holdFile = path.join(tempRoot, "hold");
+    const marker = path.join(tempRoot, "ran");
+    await withGate(markerCommand(marker), async (child, readLock) => {
+      const launcher = await observe("launcher readiness", () => fixturePid(`${holdFile}.ready`));
+      const lock = readLock()!;
+      expect(lock.pgid).toBeNull();
+      child.kill("SIGTERM");
+      const gate = await finishedGate(child, 143);
+      expect(gate).toMatchObject({ status: "failed", exit_code: 143, error_message: "GATE_INTERRUPTED: SIGTERM" });
+      expect(recordedGate(lock.owner_id)).toEqual(gate);
+      expect(groupExists(launcher)).toBe(false);
+      expect(readLock()).toBeUndefined();
+      expect(fs.existsSync(marker)).toBe(false);
+    }, { holdFile });
+
+    // Queue SIGTERM inside the reservation transaction to exercise the post-bind yield.
+    const preload = path.join(tempRoot, "interrupt-reservation.ts");
+    fs.writeFileSync(preload, `
+import { ArbDatabase } from ${JSON.stringify(path.join(SKILL_DIR, "src", "db.ts"))};
+const recordGateStart = ArbDatabase.prototype.recordGateStart;
+ArbDatabase.prototype.recordGateStart = function(options) {
+  recordGateStart.call(this, options);
+  process.kill(process.pid, "SIGTERM");
+};
+`);
+    await withGate(markerCommand(marker), async (child, readLock) => {
+      const gate = await finishedGate(child, 143);
+      expect(gate).toMatchObject({ status: "failed", exit_code: 143, error_message: "GATE_INTERRUPTED: SIGTERM" });
+      expect(recordedGate(gate.gate_id)).toEqual(gate);
+      expect(readLock()).toBeUndefined();
+      expect(fs.existsSync(marker)).toBe(false);
+    }, { preload });
+  }, testTimeout);
+
+  test("gate lock: no lock row remains after normal completion", () => {
+    const result = runArb(gateArgs([
+      "/bin/sh", "-c", 'printf "%s\\n" "$1"; printf "stderr\\n" >&2', "build", "two words",
+    ]));
+    expect(result.status).toBe(0);
+    const { gate, summaryLines } = JSON.parse(result.stdout);
+    expect(gate).toMatchObject({ status: "passed", exit_code: 0 });
+    expect(fs.readFileSync(gate.log_path, "utf8")).toBe("two words\nstderr\n");
+    expect(summaryLines).toEqual(["two words", "stderr"]);
+    expect(locks()).toEqual([]);
+  });
+
+  test("gate lock: same-group descendant retains lock after leader exit", async () => {
+    const sub = nestedRoot();
+    const build = descendantBuild(false);
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("leader PID", () => fixturePid(build.groupFile));
+      const descendantPid = await observe("descendant readiness", () => fixturePid(build.descendant.ready));
+      expect(descendantPid).not.toBe(pgid);
+      await observe("descendant to acknowledge TERM after leader exit", () => fs.existsSync(build.descendant.termAck));
+      expect(groupExists(pgid)).toBe(true);
+      expect(readLock()?.pgid).toBe(pgid);
+      const overlapping = passingGate(["-C", sub]);
+      expect(overlapping.status).toBe(1);
+      expect(overlapping.stderr).toContain("GATE_LOCKED");
+      expect(await finishedGate(child, 0)).toMatchObject({ status: "passed", exit_code: 0 });
+      expect(groupExists(pgid)).toBe(false);
+      expect(readLock()).toBeUndefined();
+    }, { groupFile: build.groupFile });
+  }, testTimeout);
+
+  test("gate timeout: TERM-resistant descendant is killed before lock release", async () => {
+    const build = descendantBuild(true);
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("leader PID", () => fixturePid(build.groupFile));
+      await observe("descendant readiness", () => fixturePid(build.descendant.ready));
+      await observe("descendant TERM acknowledgment", () => fs.existsSync(build.descendant.termAck));
+      expect(groupExists(pgid)).toBe(true);
+      expect(readLock()?.pgid).toBe(pgid);
+      const gate = await finishedGate(child, 124);
+      expect(gate).toMatchObject({ status: "failed", exit_code: 124, error_message: "GATE_TIMEOUT" });
+      expect(groupExists(pgid)).toBe(false);
+      expect(readLock()).toBeUndefined();
+    }, { flags: ["--timeout", "0.6"], groupFile: build.groupFile });
+  }, testTimeout);
+
+  test.each([
+    { signal: "SIGTERM", code: 143 },
+    { signal: "SIGINT", code: 130 },
+    { signal: "SIGHUP", code: 129 },
+  ] as const)("gate lock: SIGTERM/SIGINT/SIGHUP to gate CLI kills build group then releases lock ($signal)", async ({
+    signal, code,
+  }) => {
+    const build = descendantBuild(true, false);
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("leader PID", () => fixturePid(build.groupFile));
+      await observe("descendant readiness", () => fixturePid(build.descendant.ready));
+      const lock = readLock()!;
+      expect(lock.pgid).toBe(pgid);
+      expect(groupExists(pgid)).toBe(true);
+      child.kill(signal);
+      const gate = await finishedGate(child, code);
+      expect(gate).toMatchObject({ status: "failed", exit_code: code, error_message: `GATE_INTERRUPTED: ${signal}` });
+      expect(recordedGate(lock.owner_id)).toEqual(gate);
+      expect(groupExists(pgid)).toBe(false);
+      expect(readLock()).toBeUndefined();
+    }, { groupFile: build.groupFile });
+  }, testTimeout);
+
+  test("gate lock: second signal escalates to SIGKILL for a build that ignores SIGTERM", async () => {
+    const build = heldBuild(true);
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("build readiness", () => fixturePid(build.ready));
+      expect(readLock()?.pgid).toBe(pgid);
+      const termSentAt = performance.now();
+      child.kill("SIGTERM");
+      await observe("TERM acknowledgment", () => fs.existsSync(build.termAck));
+      expect(groupExists(pgid)).toBe(true);
+      expect(readLock()?.pgid).toBe(pgid);
+      child.kill("SIGINT");
+      const gate = await finishedGate(child, 143);
+      expect(performance.now() - termSentAt).toBeLessThan(1200);
+      expect(gate).toMatchObject({ status: "failed", exit_code: 143, error_message: "GATE_INTERRUPTED: SIGTERM" });
+      expect(groupExists(pgid)).toBe(false);
+      expect(readLock()).toBeUndefined();
+    }, { groupFile: build.ready });
+  }, testTimeout);
+
+  test("gate shutdown: first shutdown cause wins", async () => {
+    const build = heldBuild(true);
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("build readiness", () => fixturePid(build.ready));
+      expect(readLock()?.pgid).toBe(pgid);
+      await observe("TERM from timeout to reach the build", () => fs.existsSync(build.termAck));
+      expect(groupExists(pgid)).toBe(true);
+      child.kill("SIGHUP");
+      const gate = await finishedGate(child, 124);
+      expect(gate).toMatchObject({ status: "failed", exit_code: 124, error_message: "GATE_TIMEOUT" });
+      expect(groupExists(pgid)).toBe(false);
+      expect(readLock()).toBeUndefined();
+    }, { flags: ["--timeout", "0.6"], groupFile: build.ready });
+  }, testTimeout);
+
+  test("gate exit code: command exit 143 is not mapped as interruption", () => {
+    const result = runArb(gateArgs(["/bin/sh", "-c", "exit 143"]));
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout).gate).toMatchObject({
+      status: "failed",
+      exit_code: 143,
+      error_message: "command exited with code 143",
+    });
+    expect(locks()).toEqual([]);
+  });
+
+  test("gate lock: SIGKILL of gate CLI keeps lock while orphaned build runs", async () => {
+    const sub = nestedRoot();
+    const build = heldBuild();
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("build readiness", () => fixturePid(build.ready));
+      const lock = readLock()!;
+      expect(lock.pgid).toBe(pgid);
+      child.kill("SIGKILL");
+      await child.exited;
+      expect(child.signalCode).toBe("SIGKILL");
+      expect(groupExists(pgid)).toBe(true);
+      const second = passingGate(["-C", sub]);
+      expect(second.status).toBe(1);
+      expect(second.stderr).toContain("GATE_LOCKED");
+      expect(readLock()).toEqual(lock);
+    }, { groupFile: build.ready });
+  }, testTimeout);
+
+  test("gate lock: stale gate row is evicted once CLI and build are dead", async () => {
+    const sub = nestedRoot();
+    const build = heldBuild();
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("build readiness", () => fixturePid(build.ready));
+      const lock = readLock()!;
+      expect(lock.pgid).toBe(pgid);
+      child.kill("SIGKILL");
+      await child.exited;
+      expect(child.signalCode).toBe("SIGKILL");
+      expect(groupExists(pgid)).toBe(true);
+      process.kill(-pgid, "SIGKILL");
+      await observe("orphaned build group to be reaped", () => !groupExists(pgid));
+      expect(readLock()).toEqual(lock);
+      expect(passingGate(["-C", sub]).status).toBe(0);
+      expect(locks()).toEqual([]);
+    }, { groupFile: build.ready });
+  }, testTimeout);
+
+  test("gate lock: stale status snapshot preserves bound group", async () => {
+    const state = new ArbDatabase(arbHome);
+    const writer = new Database(dbPath());
+    const build = heldBuild();
+    const group = Bun.spawn(build.command, { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const pgid = await observe("detached group readiness", () => fixturePid(build.ready));
+      expect(pgid).toBe(group.pid);
+      const deadPid = spawnSync("/usr/bin/true").pid;
+      const worktree = fs.realpathSync(repoDir);
+      const owner = "gate-stale-snapshot";
+      writer.run(
+        "INSERT INTO worktree_locks (worktree, lock_kind, owner_id, pid, acquired_at) VALUES (?, 'gate', ?, ?, ?)",
+        [worktree, owner, deadPid, new Date().toISOString()],
+      );
+      const kill = process.kill;
+      let binds = 0;
+      try {
+        // Advance the row after status has fetched it and just before the PID probe.
+        process.kill = (pid, signal) => {
+          if (pid === deadPid && signal === 0) {
+            binds += writer.run("UPDATE worktree_locks SET pgid = ? WHERE owner_id = ?", [pgid, owner]).changes;
+          }
+          return kill.call(process, pid, signal);
+        };
+        state.refreshStaleRunningStates(worktree);
+      } finally {
+        process.kill = kill;
+      }
+      expect(binds).toBe(1);
+      expect(groupExists(pgid)).toBe(true);
+      expect(locks()).toMatchObject([{ worktree, owner_id: owner, pid: deadPid, pgid }]);
+    } finally {
+      state.close();
+      writer.close();
+      try {
+        process.kill(-group.pid, "SIGKILL");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+      }
+      await group.exited;
+      await observe("snapshot fixture group to exit", () => !groupExists(group.pid));
+    }
+  }, testTimeout);
+
+  test("gate lock: legacy five-column lock table migrates and its dead row is evicted", () => {
+    const legacy = new Database(dbPath(), { create: true });
+    try {
+      legacy.exec(`
+        CREATE TABLE worktree_locks (
+          worktree TEXT NOT NULL,
+          lock_kind TEXT NOT NULL,
+          owner_id TEXT NOT NULL,
+          pid INTEGER NOT NULL,
+          acquired_at TEXT NOT NULL,
+          PRIMARY KEY (worktree, lock_kind)
+        );
+      `);
+      const deadPid = spawnSync("/usr/bin/true").pid;
+      legacy.run(
+        "INSERT INTO worktree_locks VALUES (?, 'gate', 'gate-legacy', ?, ?)",
+        [fs.realpathSync(repoDir), deadPid, new Date().toISOString()],
+      );
+    } finally {
+      legacy.close();
+    }
+    new ArbDatabase(arbHome).close();
+    expect(readState((db) => db.query("PRAGMA table_info(worktree_locks)").all())).toMatchObject([
+      { name: "worktree" }, { name: "lock_kind" }, { name: "owner_id" }, { name: "pid" },
+      { name: "acquired_at" }, { name: "pgid", type: "INTEGER", notnull: 0 },
+    ]);
+    expect(locks()).toMatchObject([{ owner_id: "gate-legacy", pgid: null }]);
+    expect(passingGate().status).toBe(0);
+    expect(locks()).toEqual([]);
+  });
+
+  test("gate launcher: nonexistent command fails and releases lock", () => {
+    const missingCommand = path.join(tempRoot, "missing-gate-command");
+    const result = runArb(gateArgs([missingCommand]));
+    expect(result.status).toBe(1);
+    const { gate } = JSON.parse(result.stdout);
+    expect(gate.status).toBe("failed");
+    expect([126, 127]).toContain(gate.exit_code);
+    const log = fs.readFileSync(gate.log_path, "utf8");
+    expect(log).toContain(missingCommand);
+    expect(log).toMatch(/not found|No such file/);
+    expect(locks()).toEqual([]);
+    expect(passingGate().status).toBe(0);
+  });
+
+  test("gate launcher: nonexistent bare command name records 127", () => {
+    const missingCommand = `arb-missing-gate-command-${crypto.randomUUID()}`;
+    const result = runArb(gateArgs([missingCommand]));
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout).gate).toMatchObject({ status: "failed", exit_code: 127 });
+    expect(locks()).toEqual([]);
+  });
+
+  test("gate lock: writer and gate locks are independent in both acquisition orders", async () => {
+    const build = heldBuild();
+    const writerReady = path.join(tempRoot, "writer.ready");
+    const writerRelease = path.join(tempRoot, "writer.release");
+    const heldCodex = writeExecutable(path.join(binDir, "held-codex"), `#!/bin/sh
+if [ "$1" = exec ]; then
+  : > "$ARB_TEST_WRITER_READY"
+  while [ ! -e "$ARB_TEST_WRITER_RELEASE" ]; do sleep 0.02; done
+fi
+exec "$ARB_TEST_WRITER_MOCK" "$@"
+`);
+    const writerBrief = writeBrief("gate-writer");
+    const writerArgs = ["run", "--role", "implement", "--task", "gate-writer", "--brief", writerBrief];
+    await withGate(build.command, async (child, readLock) => {
+      await observe("first build readiness", () => fixturePid(build.ready));
+      expect(readLock()?.lock_kind).toBe("gate");
+      try {
+        const detached = runArb([...writerArgs, "--detach", "--json"], {
+          ARB_CODEX_BIN: heldCodex,
+          ARB_TEST_WRITER_MOCK: path.join(binDir, "mock-codex"),
+          ARB_TEST_WRITER_READY: writerReady,
+          ARB_TEST_WRITER_RELEASE: writerRelease,
+        });
+        expect(detached.status).toBe(0);
+        const writerId = JSON.parse(detached.stdout).attempt_id as string;
+        await observe("writer readiness", () => fs.existsSync(writerReady));
+        expect(locks()).toContainEqual(expect.objectContaining({ lock_kind: "write", owner_id: writerId }));
+        expect(readLock()?.lock_kind).toBe("gate");
+        const blockedWriter = runArb(writerArgs);
+        expect(blockedWriter.status).toBe(1);
+        expect(blockedWriter.stderr).toContain("WRITE_LOCKED");
+        fs.writeFileSync(build.release, "");
+        expect((await finishedGate(child, 0)).status).toBe("passed");
+        expect(locks()).toMatchObject([{ lock_kind: "write", owner_id: writerId }]);
+        expect(passingGate().status).toBe(0);
+        expect(locks()).toMatchObject([{ lock_kind: "write", owner_id: writerId }]);
+        fs.writeFileSync(writerRelease, "");
+        expect(runArb(["wait", writerId, "--timeout", "3", "--kill-on-timeout"]).status).toBe(0);
+        expect(locks()).toEqual([]);
+      } finally {
+        const writer = locks().find((row) => row.lock_kind === "write");
+        if (writer) {
+          try {
+            runArb(["cancel", writer.owner_id]);
+          } finally {
+            try {
+              process.kill(-writer.pid, "SIGKILL");
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+            }
+          }
+        }
+      }
+    }, { groupFile: build.ready });
+  }, testTimeout);
 });
