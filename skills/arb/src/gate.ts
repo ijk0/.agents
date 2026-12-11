@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import type { Writable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
+import { text as readStreamText } from "node:stream/consumers";
 import { setImmediate } from "node:timers/promises";
 import { ArbDatabase, ArbGuardError, generateId, isProcessGroupAlive, type GateRecord } from "./db.ts";
 import { computeProjectSlug, currentGitHead, resolveWorktree } from "./tree.ts";
@@ -100,13 +101,17 @@ export async function runHostGate(opts: {
 
   let reserved = false;
   let pgid: number | null = null;
+  let deadlineAt: number | undefined;
   let shutdownCause: ShutdownCause | undefined;
   const shutdown = Promise.withResolvers<void>();
+  const deadlineExpired = () => deadlineAt !== undefined && performance.now() >= deadlineAt;
   const requestShutdown = (cause: ShutdownCause) => {
     if (shutdownCause === undefined) {
-      shutdownCause = cause;
+      shutdownCause = deadlineExpired() ? "timeout" : cause;
       shutdown.resolve();
-    } else if (cause !== "timeout" && pgid !== null) {
+      if (shutdownCause === cause) return;
+    }
+    if (cause !== "timeout" && pgid !== null) {
       signalGroup(pgid, "SIGKILL");
     }
   };
@@ -143,11 +148,12 @@ export async function runHostGate(opts: {
       const markerMtimeMs = fs.statSync(markerPath).mtimeMs;
 
       const logFd = fs.openSync(logPath, "w");
+      let failurePipe: Readable | null | undefined;
       try {
         const child = spawn(
-          "/bin/sh",
-          ["-c", 'IFS= read -r go <&3 && [ "$go" = go ] && exec "$@" 3<&-; exit 125', "arb-gate", ...opts.commandArgs],
-          { cwd: runDir, env: process.env, detached: true, stdio: ["ignore", logFd, logFd, "pipe"] },
+          process.execPath,
+          ["--no-env-file", "--config=/dev/null", path.join(import.meta.dir, "gate-launcher.ts"), ...opts.commandArgs],
+          { cwd: runDir, env: process.env, detached: true, stdio: ["ignore", logFd, logFd, "pipe", "pipe"] },
         );
         pgid = child.pid ?? null;
         const leaderExit = new Promise<void>((resolve) => {
@@ -165,12 +171,17 @@ export async function runHostGate(opts: {
         launcherPipe?.on("error", (err) => {
           errorMessage ??= err.message;
         });
+        // Only the launcher has fd 4. The command's stdout and stderr go directly to the log.
+        failurePipe = child.stdio[4] as Readable | null | undefined;
+        const spawnFailure = failurePipe && readStreamText(failurePipe).catch(
+          (err) => `gate launcher error channel: ${err.message}`,
+        );
 
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           let bound = false;
           if (pgid !== null) {
-            if (!launcherPipe?.writable) throw new Error("gate launcher is missing its control pipe");
+            if (!launcherPipe?.writable || !failurePipe) throw new Error("gate launcher is missing a control pipe");
 
             // Test-only pause with the launcher still waiting for authorization.
             const holdFile = process.env.ARB_TEST_GATE_HOLD_FILE;
@@ -185,7 +196,9 @@ export async function runHostGate(opts: {
           if (bound && !shutdownCause) {
             launcherPipe!.end("go\n");
             if (opts.timeoutSec !== undefined) {
-              timer = setTimeout(() => requestShutdown("timeout"), opts.timeoutSec * 1000);
+              const timeoutMs = opts.timeoutSec * 1000;
+              deadlineAt = performance.now() + timeoutMs;
+              timer = setTimeout(() => requestShutdown("timeout"), timeoutMs);
             }
             await Promise.race([leaderExit, shutdown.promise]);
           } else {
@@ -197,16 +210,27 @@ export async function runHostGate(opts: {
             }
           }
         } finally {
-          if (timer !== undefined) clearTimeout(timer);
-          if (launcherPipe && !launcherPipe.writableEnded) launcherPipe.end();
-          // A shutdown request can arrive before the leader exits. The group must
-          // finish cleanup within the same wait, including when the leader resists TERM.
-          if (pgid !== null && await terminateGroup(pgid)) {
-            pgid = null;
+          try {
+            if (launcherPipe && !launcherPipe.writableEnded) launcherPipe.end();
+            // A shutdown request can arrive before the leader exits. The group must
+            // finish cleanup within the same wait, including when the leader resists TERM.
+            if (pgid !== null && await terminateGroup(pgid)) pgid = null;
+          } finally {
+            if (deadlineExpired()) requestShutdown("timeout");
+            deadlineAt = undefined;
+            if (timer !== undefined) clearTimeout(timer);
+          }
+          if (pgid === null) {
             await leaderExit;
+            const failure = await spawnFailure;
+            if (failure) {
+              exitCode = 1;
+              errorMessage = failure;
+            }
           }
         }
       } finally {
+        failurePipe?.destroy();
         fs.closeSync(logFd);
       }
 

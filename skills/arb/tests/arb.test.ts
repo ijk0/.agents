@@ -934,30 +934,41 @@ describe("gate process groups", () => {
     return output.gate;
   }
 
-  function heldBuild(resistTerm = false) {
+  // The launcher is the group leader now. Ask the OS for the fixture's PGID.
+  const printGroupId = `
+import { dlopen } from "bun:ffi";
+const library = process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6";
+const libc = dlopen(library, { getpgrp: { args: [], returns: "i32" } });
+console.log(libc.symbols.getpgrp());
+`;
+
+  function heldBuild(resistTerm = false, reportGroup = true) {
     const ready = path.join(tempRoot, "build.ready");
     const release = path.join(tempRoot, "build.release");
     const termAck = path.join(tempRoot, "build.term");
     const script = [
       ...(resistTerm ? [`trap 'printf "TERM\n" > "$3"' TERM`] : []),
-      'printf "%s\\n" "$$" > "$1"',
+      reportGroup ? '"$4" --no-env-file --config=/dev/null -e "$5" > "$1" || exit 1' : 'printf "%s\\n" "$$" > "$1"',
       'while [ ! -e "$2" ]; do sleep 0.02; done',
     ].join("\n");
-    return { ready, release, termAck, command: ["/bin/sh", "-c", script, "build", ready, release, termAck] };
+    const command = ["/bin/sh", "-c", script, "build", ready, release, termAck, process.execPath, printGroupId];
+    return { ready, release, termAck, command };
   }
 
   function descendantBuild(leaderWaits: boolean, resistTerm = true) {
-    const groupFile = path.join(tempRoot, "leader.pid");
-    const descendant = heldBuild(resistTerm);
+    const groupFile = path.join(tempRoot, "build.pgid");
+    const descendant = heldBuild(resistTerm, false);
     const script = [
-      'printf "%s\\n" "$$" > "$1"',
+      '"$3" --no-env-file --config=/dev/null -e "$4" > "$1" || exit 1',
       'child_ready=$2',
-      'shift 2',
+      'shift 4',
       '"$@" </dev/null >/dev/null 2>&1 &',
       'while [ ! -s "$child_ready" ]; do sleep 0.02; done',
       leaderWaits ? "wait" : "exit 0",
     ].join("\n");
-    const command = ["/bin/sh", "-c", script, "leader", groupFile, descendant.ready, ...descendant.command];
+    const command = [
+      "/bin/sh", "-c", script, "leader", groupFile, descendant.ready, process.execPath, printGroupId, ...descendant.command,
+    ];
     return { groupFile, descendant, command };
   }
 
@@ -1135,6 +1146,20 @@ ArbDatabase.prototype.recordGateStart = function(options) {
     }, { flags: ["--timeout", "0.6"], groupFile: build.groupFile });
   }, testTimeout);
 
+  test("gate timeout: deadline stays armed while a TERM-resistant child outlives a wrapper that exited 0", async () => {
+    const build = descendantBuild(false);
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("build PGID", () => fixturePid(build.groupFile));
+      await observe("descendant TERM acknowledgment after wrapper exit", () => fs.existsSync(build.descendant.termAck));
+      expect(readLock()?.pgid).toBe(pgid);
+      expect(groupExists(pgid)).toBe(true);
+      const gate = await finishedGate(child, 124);
+      expect(gate).toMatchObject({ status: "failed", exit_code: 124, error_message: "GATE_TIMEOUT" });
+      expect(groupExists(pgid)).toBe(false);
+      expect(readLock()).toBeUndefined();
+    }, { flags: ["--timeout", "0.6"], groupFile: build.groupFile });
+  }, testTimeout);
+
   test.each([
     { signal: "SIGTERM", code: 143 },
     { signal: "SIGINT", code: 130 },
@@ -1190,6 +1215,26 @@ ArbDatabase.prototype.recordGateStart = function(options) {
       expect(groupExists(pgid)).toBe(false);
       expect(readLock()).toBeUndefined();
     }, { flags: ["--timeout", "0.6"], groupFile: build.ready });
+  }, testTimeout);
+
+  test("gate shutdown: expired deadline beats a later SIGHUP", async () => {
+    const build = descendantBuild(false);
+    const timeoutSeconds = 0.6;
+    await withGate(build.command, async (child, readLock) => {
+      const pgid = await observe("build PGID", () => fixturePid(build.groupFile));
+      await observe("descendant TERM acknowledgment after wrapper exit", () => fs.existsSync(build.descendant.termAck));
+      // The deadline was armed before the wrapper started. One timeout interval
+      // after this acknowledgment puts SIGHUP past it, within the TERM grace period.
+      const deadlinePassedBy = performance.now() + timeoutSeconds * 1000;
+      await observe("gate deadline to have elapsed", () => performance.now() >= deadlinePassedBy);
+      expect(groupExists(pgid)).toBe(true);
+      expect(readLock()?.pgid).toBe(pgid);
+      child.kill("SIGHUP");
+      const gate = await finishedGate(child, 124);
+      expect(gate).toMatchObject({ status: "failed", exit_code: 124, error_message: "GATE_TIMEOUT" });
+      expect(groupExists(pgid)).toBe(false);
+      expect(readLock()).toBeUndefined();
+    }, { flags: ["--timeout", String(timeoutSeconds)], groupFile: build.groupFile });
   }, testTimeout);
 
   test("gate exit code: command exit 143 is not mapped as interruption", () => {
@@ -1321,20 +1366,77 @@ ArbDatabase.prototype.recordGateStart = function(options) {
     const result = runArb(gateArgs([missingCommand]));
     expect(result.status).toBe(1);
     const { gate } = JSON.parse(result.stdout);
-    expect(gate.status).toBe("failed");
-    expect([126, 127]).toContain(gate.exit_code);
+    expect(gate).toMatchObject({ status: "failed", exit_code: 1 });
+    expect(gate.error_message).toContain("ENOENT");
     const log = fs.readFileSync(gate.log_path, "utf8");
     expect(log).toContain(missingCommand);
-    expect(log).toMatch(/not found|No such file/);
+    expect(log).toContain("ENOENT");
     expect(locks()).toEqual([]);
     expect(passingGate().status).toBe(0);
   });
 
-  test("gate launcher: nonexistent bare command name records 127", () => {
+  test("gate launcher: nonexistent bare command name fails with ENOENT", () => {
     const missingCommand = `arb-missing-gate-command-${crypto.randomUUID()}`;
     const result = runArb(gateArgs([missingCommand]));
     expect(result.status).toBe(1);
-    expect(JSON.parse(result.stdout).gate).toMatchObject({ status: "failed", exit_code: 127 });
+    const { gate } = JSON.parse(result.stdout);
+    expect(gate).toMatchObject({ status: "failed", exit_code: 1 });
+    expect(gate.error_message).toContain("ENOENT");
+    expect(gate.error_message).toContain(missingCommand);
+    expect(locks()).toEqual([]);
+  });
+
+  test("gate launcher: shebang-less executable script fails like base", () => {
+    const marker = path.join(tempRoot, "no-shebang-ran");
+    const script = writeExecutable(path.join(tempRoot, "no-shebang"), 'printf "ran\\n" > "$1"\nexit 0\n');
+    const result = runArb(gateArgs([script, marker]));
+    expect(result.status).toBe(1);
+    const { gate } = JSON.parse(result.stdout);
+    expect(gate).toMatchObject({ status: "failed", exit_code: 1 });
+    expect(gate.error_message).toMatch(/ENOEXEC|exec format error/i);
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(locks()).toEqual([]);
+  });
+
+  test("gate launcher: non-executable file fails with EACCES", () => {
+    const script = path.join(tempRoot, "no-exec-permission");
+    fs.writeFileSync(script, "#!/bin/sh\nexit 0\n", { mode: 0o644 });
+    const result = runArb(gateArgs([script]));
+    expect(result.status).toBe(1);
+    const { gate } = JSON.parse(result.stdout);
+    expect(gate).toMatchObject({ status: "failed", exit_code: 1 });
+    expect(gate.error_message).toContain("EACCES");
+    expect(locks()).toEqual([]);
+  });
+
+  test("gate launcher: DYLD_LIBRARY_PATH and custom env reach the command unchanged", () => {
+    const libraryPath = path.join(tempRoot, "libraries");
+    const customValue = "value with spaces\nand a newline";
+    fs.mkdirSync(libraryPath);
+    fs.writeFileSync(path.join(repoDir, ".env"), "ARB_TEST_GATE_DOTENV=project-value\n");
+    const env = arbEnv({ DYLD_LIBRARY_PATH: libraryPath, ARB_TEST_CUSTOM_VAR: customValue });
+    delete env.ARB_TEST_GATE_DOTENV;
+    const command = [
+      process.execPath, "--no-env-file", "-e",
+      "console.log(JSON.stringify([process.env.DYLD_LIBRARY_PATH, process.env.ARB_TEST_CUSTOM_VAR, process.env.ARB_TEST_GATE_DOTENV]))",
+    ];
+    const result = spawnSync(process.execPath, ["--no-env-file", ARB_BIN, ...gateArgs(command)], {
+      cwd: repoDir, env, encoding: "utf8",
+    });
+    expect(result.status).toBe(0);
+    const { gate } = JSON.parse(result.stdout);
+    expect(gate).toMatchObject({ status: "passed", exit_code: 0 });
+    expect(JSON.parse(fs.readFileSync(gate.log_path, "utf8"))).toEqual([libraryPath, customValue, null]);
+  });
+
+  test("gate launcher: command killed by signal is reported like base", () => {
+    const result = runArb(gateArgs([process.execPath, "-e", 'process.kill(process.pid, "SIGUSR1")']));
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout).gate).toMatchObject({
+      status: "failed",
+      exit_code: 1,
+      error_message: "gate terminated by SIGUSR1",
+    });
     expect(locks()).toEqual([]);
   });
 
