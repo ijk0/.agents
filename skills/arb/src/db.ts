@@ -84,6 +84,19 @@ export function isPidAlive(pid: number | null | undefined): boolean {
   }
 }
 
+export function isProcessGroupAlive(pgid: number | null): boolean {
+  if (pgid === null || pgid <= 1) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EPERM") return true;
+    if (code === "ESRCH") return false;
+    throw err;
+  }
+}
+
 function killProcessOrGroup(pid: number | null | undefined, sig: NodeJS.Signals): void {
   if (!pid || pid <= 1) return;
   try {
@@ -179,6 +192,7 @@ export class ArbDatabase {
         owner_id TEXT NOT NULL,
         pid INTEGER NOT NULL,
         acquired_at TEXT NOT NULL,
+        pgid INTEGER,
         PRIMARY KEY (worktree, lock_kind)
       );
     `);
@@ -201,6 +215,14 @@ export class ArbDatabase {
     );
     if (!gateCols.has("start_tree_hash")) {
       this.db.exec("ALTER TABLE gates ADD COLUMN start_tree_hash TEXT");
+    }
+
+    const lockCols = this.db.query<{ name: string }, []>("PRAGMA table_info(worktree_locks)");
+    const hasPgid = () => lockCols.all().some((col) => col.name === "pgid");
+    if (!hasPgid()) {
+      this.db.transaction(() => {
+        if (!hasPgid()) this.db.exec("ALTER TABLE worktree_locks ADD COLUMN pgid INTEGER");
+      }).immediate();
     }
   }
 
@@ -282,17 +304,27 @@ export class ArbDatabase {
       lock_kind: string;
       owner_id: string;
       pid: number;
+      pgid: number | null;
     }[];
     for (const lock of locks) {
-      if (!isPidAlive(lock.pid)) {
-        const ownerAttempt = this.getAttempt(lock.owner_id);
-        if (ownerAttempt && ownerAttempt.status === "running" && isPidAlive(ownerAttempt.engine_pid)) {
-          continue;
-        }
+      if (isPidAlive(lock.pid)) continue;
+      if (lock.lock_kind === "gate") {
+        if (isProcessGroupAlive(lock.pgid)) continue;
         this.db
-          .query("DELETE FROM worktree_locks WHERE worktree = ? AND lock_kind = ? AND owner_id = ?")
-          .run(lock.worktree, lock.lock_kind, lock.owner_id);
+          .query(
+            `DELETE FROM worktree_locks
+             WHERE worktree = ? AND lock_kind = ? AND owner_id = ? AND pid = ? AND pgid IS ?`,
+          )
+          .run(lock.worktree, lock.lock_kind, lock.owner_id, lock.pid, lock.pgid);
+        continue;
       }
+      const ownerAttempt = this.getAttempt(lock.owner_id);
+      if (ownerAttempt && ownerAttempt.status === "running" && isPidAlive(ownerAttempt.engine_pid)) {
+        continue;
+      }
+      this.db
+        .query("DELETE FROM worktree_locks WHERE worktree = ? AND lock_kind = ? AND owner_id = ?")
+        .run(lock.worktree, lock.lock_kind, lock.owner_id);
     }
   }
 
@@ -657,6 +689,18 @@ export class ArbDatabase {
         "INSERT OR REPLACE INTO worktree_locks (worktree, lock_kind, owner_id, pid, acquired_at) VALUES (?, 'gate', ?, ?, ?)",
       )
       .run(worktree, gateId, process.pid, new Date().toISOString());
+  }
+
+  bindGateBuildGroup(worktree: string, gateId: string, pgid: number): boolean {
+    return this.db.transaction(() => {
+      const result = this.db
+        .query(
+          `UPDATE worktree_locks SET pgid = ?
+           WHERE worktree = ? AND lock_kind = 'gate' AND owner_id = ? AND pid = ?`,
+        )
+        .run(pgid, worktree, gateId, process.pid);
+      return result.changes === 1;
+    }).immediate();
   }
 
   releaseGateLock(worktree: string, gateId: string): void {

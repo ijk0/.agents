@@ -1,8 +1,44 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { ArbDatabase, ArbGuardError, generateId, type GateRecord } from "./db.ts";
+import type { Readable, Writable } from "node:stream";
+import { text as readStreamText } from "node:stream/consumers";
+import { setImmediate } from "node:timers/promises";
+import { ArbDatabase, ArbGuardError, generateId, isProcessGroupAlive, type GateRecord } from "./db.ts";
 import { computeProjectSlug, currentGitHead, resolveWorktree } from "./tree.ts";
+
+const INTERRUPT_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
+type InterruptSignal = keyof typeof INTERRUPT_EXIT_CODES;
+type ShutdownCause = "timeout" | InterruptSignal;
+
+function signalGroup(pgid: number, signal: "SIGTERM" | "SIGKILL"): void {
+  try {
+    process.kill(-pgid, signal);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    // The probe determines whether the lock can be released, even if signaling fails.
+    if (code !== "ESRCH" && code !== "EPERM") throw err;
+  }
+}
+
+async function waitForGroupExit(pgid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = performance.now() + timeoutMs;
+  while (isProcessGroupAlive(pgid)) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    await Bun.sleep(Math.min(20, remaining));
+  }
+  return true;
+}
+
+async function terminateGroup(pgid: number): Promise<boolean> {
+  if (!isProcessGroupAlive(pgid)) return true;
+  // Killing leftover group members is part of the gate mutex. Daemons that leave the group are out of scope.
+  signalGroup(pgid, "SIGTERM");
+  if (await waitForGroupExit(pgid, 1500)) return true;
+  signalGroup(pgid, "SIGKILL");
+  return waitForGroupExit(pgid, 5000);
+}
 
 function findTestXmlFiles(rootDir: string): string[] {
   const results: string[] = [];
@@ -38,7 +74,7 @@ export async function runHostGate(opts: {
   reportDir?: string;
   expectReports?: number;
   timeoutSec?: number;
-}): Promise<{ gate: GateRecord; summaryLines: string[] }> {
+}): Promise<{ gate: GateRecord; summaryLines: string[]; interrupted: boolean }> {
   if (opts.commandArgs.length === 0) {
     throw new ArbGuardError("INVALID_GATE_CMD", "arb gate requires a command after '--'");
   }
@@ -63,174 +99,222 @@ export async function runHostGate(opts: {
   const markerPath = path.join(opts.db.logsDir, `${gateId}.start`);
   const startHead = currentGitHead(realWorktree);
 
-  opts.db.db.transaction(() => {
-    opts.db.acquireGateLock(realWorktree, gateId);
-    opts.db.recordGateStart({
-      gateId,
-      taskId: opts.taskId,
-      projectSlug,
-      worktree: realWorktree,
-      command: JSON.stringify(opts.commandArgs),
-      startTreeHash: startHead,
-      treeHash: startHead,
-      logPath,
-      startedAtMs: Date.now(),
-    });
-  }).immediate();
+  let reserved = false;
+  let pgid: number | null = null;
+  let deadlineAt: number | undefined;
+  let shutdownCause: ShutdownCause | undefined;
+  const shutdown = Promise.withResolvers<void>();
+  const deadlineExpired = () => deadlineAt !== undefined && performance.now() >= deadlineAt;
+  const requestShutdown = (cause: ShutdownCause) => {
+    if (shutdownCause === undefined) {
+      shutdownCause = deadlineExpired() ? "timeout" : cause;
+      shutdown.resolve();
+      if (shutdownCause === cause) return;
+    }
+    if (cause !== "timeout" && pgid !== null) {
+      signalGroup(pgid, "SIGKILL");
+    }
+  };
+  const signals = Object.keys(INTERRUPT_EXIT_CODES) as InterruptSignal[];
+  const handlers = signals.map((signal) => ({ signal, handler: () => requestShutdown(signal) }));
 
   try {
-    fs.mkdirSync(opts.db.logsDir, { recursive: true });
-    fs.writeFileSync(markerPath, `${Date.now()}\n`, "utf8");
-    const markerMtimeMs = fs.statSync(markerPath).mtimeMs;
+    for (const { signal, handler } of handlers) process.on(signal, handler);
+    opts.db.db.transaction(() => {
+      opts.db.acquireGateLock(realWorktree, gateId);
+      opts.db.recordGateStart({
+        gateId,
+        taskId: opts.taskId,
+        projectSlug,
+        worktree: realWorktree,
+        command: JSON.stringify(opts.commandArgs),
+        startTreeHash: startHead,
+        treeHash: startHead,
+        logPath,
+        startedAtMs: Date.now(),
+      });
+    }).immediate();
+    reserved = true;
 
-    const logFd = fs.openSync(logPath, "w");
-    let spawnError: string | undefined;
-    let timedOut = false;
     let exitCode = 1;
-
-    try {
-      const child = spawn(opts.commandArgs[0]!, opts.commandArgs.slice(1), {
-        cwd: runDir,
-        env: process.env,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-      const recordOutput = (chunk: Buffer) => {
-        try {
-          fs.writeFileSync(logFd, chunk);
-        } catch {
-          // Best-effort log write.
-        }
-      };
-      child.stdout.on("data", recordOutput);
-      child.stderr.on("data", recordOutput);
-
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      if (opts.timeoutSec !== undefined && child.pid) {
-        const pid = child.pid;
-        timer = setTimeout(() => {
-          timedOut = true;
-          try {
-            process.kill(-pid, "SIGTERM");
-          } catch {
-            try {
-              process.kill(pid, "SIGTERM");
-            } catch {
-              // Already exited.
-            }
-          }
-          setTimeout(() => {
-            try {
-              process.kill(-pid, "SIGKILL");
-            } catch {
-              try {
-                process.kill(pid, "SIGKILL");
-              } catch {
-                // Already exited.
-              }
-            }
-          }, 1500).unref();
-        }, opts.timeoutSec * 1000);
-      }
-
-      exitCode = await new Promise<number>((resolve) => {
-        child.on("error", (err) => {
-          spawnError = err.message;
-          resolve(1);
-        });
-        child.on("close", (code, signal) => {
-          if (signal && !timedOut) spawnError ||= `gate terminated by ${signal}`;
-          resolve(code ?? 1);
-        });
-      });
-
-      if (timer) clearTimeout(timer);
-      if (timedOut) {
-        exitCode = 124;
-        spawnError = "GATE_TIMEOUT";
-      } else if (spawnError && exitCode === 0) {
-        exitCode = 1;
-      }
-    } finally {
-      fs.closeSync(logFd);
-    }
-
-    const verifyReports = opts.reportDir !== undefined || opts.expectReports !== undefined;
-    const reportRoot = opts.reportDir ? path.resolve(runDir, opts.reportDir) : runDir;
-    const xmlFiles = verifyReports ? findTestXmlFiles(reportRoot) : [];
-
+    let errorMessage: string | null = null;
+    let endHead = startHead;
     let freshReports = 0;
     let staleReports = 0;
-    for (const xml of xmlFiles) {
-      const st = fs.statSync(xml);
-      if (st.mtimeMs + 5 >= markerMtimeMs) {
-        freshReports += 1;
-      } else {
-        staleReports += 1;
+    let summaryLines: string[] = [];
+    try {
+      fs.mkdirSync(opts.db.logsDir, { recursive: true });
+      fs.writeFileSync(markerPath, `${Date.now()}\n`, "utf8");
+      const markerMtimeMs = fs.statSync(markerPath).mtimeMs;
+
+      const logFd = fs.openSync(logPath, "w");
+      let failurePipe: Readable | null | undefined;
+      try {
+        const child = spawn(
+          process.execPath,
+          ["--no-env-file", "--config=/dev/null", path.join(import.meta.dir, "gate-launcher.ts"), runDir, ...opts.commandArgs],
+          { cwd: "/", env: process.env, detached: true, stdio: ["ignore", logFd, logFd, "pipe", "pipe"] },
+        );
+        pgid = child.pid ?? null;
+        const leaderExit = new Promise<void>((resolve) => {
+          child.once("error", (err) => {
+            errorMessage ??= err.message;
+            resolve();
+          });
+          child.once("exit", (code, signal) => {
+            exitCode = code ?? 1;
+            if (signal) errorMessage ??= `gate terminated by ${signal}`;
+            resolve();
+          });
+        });
+        const launcherPipe = child.stdio[3] as Writable | null | undefined;
+        launcherPipe?.on("error", (err) => {
+          errorMessage ??= err.message;
+        });
+        // Only the launcher has fd 4. The command's stdout and stderr go directly to the log.
+        failurePipe = child.stdio[4] as Readable | null | undefined;
+        const spawnFailure = failurePipe && readStreamText(failurePipe).catch(
+          (err) => `gate launcher error channel: ${err.message}`,
+        );
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          let bound = false;
+          if (pgid !== null) {
+            if (!launcherPipe?.writable || !failurePipe) throw new Error("gate launcher is missing a control pipe");
+
+            // Test-only pause with the launcher still waiting for authorization.
+            const holdFile = process.env.ARB_TEST_GATE_HOLD_FILE;
+            if (holdFile) {
+              fs.writeFileSync(`${holdFile}.ready`, `${pgid}\n`);
+              while (!shutdownCause && !fs.existsSync(holdFile)) await Bun.sleep(10);
+            }
+
+            bound = opts.db.bindGateBuildGroup(realWorktree, gateId, pgid);
+            await setImmediate();
+          }
+          if (bound && !shutdownCause) {
+            launcherPipe!.end("go\n");
+            if (opts.timeoutSec !== undefined) {
+              const timeoutMs = opts.timeoutSec * 1000;
+              deadlineAt = performance.now() + timeoutMs;
+              timer = setTimeout(() => requestShutdown("timeout"), timeoutMs);
+            }
+            await Promise.race([leaderExit, shutdown.promise]);
+          } else {
+            launcherPipe?.end();
+            await leaderExit;
+            if (pgid !== null && !bound) {
+              exitCode = 1;
+              errorMessage = `GATE_LOCK_LOST: could not bind ${gateId} to process group ${pgid}`;
+            }
+          }
+        } finally {
+          try {
+            if (launcherPipe && !launcherPipe.writableEnded) launcherPipe.end();
+            // A shutdown request can arrive before the leader exits. The group must
+            // finish cleanup within the same wait, including when the leader resists TERM.
+            if (pgid !== null && await terminateGroup(pgid)) pgid = null;
+          } finally {
+            if (deadlineExpired()) requestShutdown("timeout");
+            deadlineAt = undefined;
+            if (timer !== undefined) clearTimeout(timer);
+          }
+          if (pgid === null || child.exitCode !== null || child.signalCode !== null) {
+            await leaderExit;
+            const failure = await spawnFailure;
+            if (failure) {
+              exitCode = 1;
+              errorMessage = failure.startsWith("signal:")
+                ? `gate terminated by ${failure.slice("signal:".length)}`
+                : failure.replace(/^spawn:/, "");
+            }
+          }
+        }
+      } finally {
+        failurePipe?.destroy();
+        fs.closeSync(logFd);
       }
+
+      if (errorMessage && exitCode === 0) exitCode = 1;
+
+      const verifyReports = opts.reportDir !== undefined || opts.expectReports !== undefined;
+      const reportRoot = opts.reportDir ? path.resolve(runDir, opts.reportDir) : runDir;
+      const xmlFiles = verifyReports ? findTestXmlFiles(reportRoot) : [];
+
+      for (const xml of xmlFiles) {
+        const st = fs.statSync(xml);
+        if (st.mtimeMs + 5 >= markerMtimeMs) {
+          freshReports += 1;
+        } else {
+          staleReports += 1;
+        }
+      }
+
+      endHead = currentGitHead(realWorktree);
+      if (exitCode !== 0) {
+        errorMessage ??= `command exited with code ${exitCode}`;
+      } else if (startHead !== endHead) {
+        errorMessage = `HEAD_CHANGED: gate started on ${startHead || "(none)"} and finished on ${endHead || "(none)"}`;
+      } else if (verifyReports && staleReports > 0) {
+        errorMessage = `STALE_TEST_REPORT: found ${staleReports} stale TEST-*.xml file(s) older than gate start marker in ${reportRoot}`;
+      } else if (opts.expectReports !== undefined && freshReports < opts.expectReports) {
+        errorMessage = `MISSING_TEST_REPORTS: expected at least ${opts.expectReports} fresh TEST-*.xml file(s), found ${freshReports}`;
+      }
+
+      const rawLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+      const relevant = rawLog
+        .split(/\r?\n/)
+        .filter((ln) =>
+          /(FAIL|ERROR|BUILD (SUCCESSFUL|FAILED)|tests? completed|pass|ok\b|summary)/i.test(ln),
+        )
+        .slice(-20);
+      const tailFallback = rawLog
+        .split(/\r?\n/)
+        .filter((ln) => ln.trim().length > 0)
+        .slice(-12);
+      summaryLines = relevant.length > 0 ? relevant : tailFallback;
+    } catch (err) {
+      exitCode = 1;
+      endHead = startHead;
+      freshReports = 0;
+      staleReports = 0;
+      errorMessage = err instanceof Error ? err.message : String(err);
     }
 
-    const endHead = currentGitHead(realWorktree);
-    let status: "passed" | "failed" = exitCode === 0 ? "passed" : "failed";
-    let errorMessage: string | null = null;
-
-    if (exitCode !== 0) {
-      errorMessage = spawnError || `command exited with code ${exitCode}`;
-    } else if (startHead !== endHead) {
-      status = "failed";
-      errorMessage = `HEAD_CHANGED: gate started on ${startHead || "(none)"} and finished on ${endHead || "(none)"}`;
-    } else if (verifyReports && staleReports > 0) {
-      status = "failed";
-      errorMessage = `STALE_TEST_REPORT: found ${staleReports} stale TEST-*.xml file(s) older than gate start marker in ${reportRoot}`;
-    } else if (opts.expectReports !== undefined && freshReports < opts.expectReports) {
-      status = "failed";
-      errorMessage = `MISSING_TEST_REPORTS: expected at least ${opts.expectReports} fresh TEST-*.xml file(s), found ${freshReports}`;
+    if (shutdownCause === "timeout") {
+      exitCode = 124;
+      errorMessage = "GATE_TIMEOUT";
+    } else if (shutdownCause !== undefined) {
+      exitCode = INTERRUPT_EXIT_CODES[shutdownCause];
+      errorMessage = `GATE_INTERRUPTED: ${shutdownCause}`;
     }
-
-    const finalized = opts.db.finalizeGate({
+    if (pgid !== null) {
+      const cleanupError = `GATE_GROUP_ALIVE: process group ${pgid} could not be confirmed gone after cleanup; gate lock retained`;
+      errorMessage = errorMessage ? `${errorMessage}\n${cleanupError}` : cleanupError;
+    }
+    const gate = opts.db.finalizeGate({
       gateId,
-      status,
+      status: exitCode === 0 && errorMessage === null ? "passed" : "failed",
       exitCode,
       treeHash: endHead || startHead,
       freshReports,
       staleReports,
       errorMessage,
     });
-
-    const rawLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
-    const relevant = rawLog
-      .split(/\r?\n/)
-      .filter((ln) =>
-        /(FAIL|ERROR|BUILD (SUCCESSFUL|FAILED)|tests? completed|pass|ok\b|summary)/i.test(ln),
-      )
-      .slice(-20);
-    const tailFallback = rawLog
-      .split(/\r?\n/)
-      .filter((ln) => ln.trim().length > 0)
-      .slice(-12);
-
-    return {
-      gate: finalized,
-      summaryLines: relevant.length > 0 ? relevant : tailFallback,
-    };
-  } catch (err) {
-    const gate = opts.db.finalizeGate({
-      gateId,
-      status: "failed",
-      exitCode: 1,
-      treeHash: startHead,
-      freshReports: 0,
-      staleReports: 0,
-      errorMessage: err instanceof Error ? err.message : String(err),
-    });
-    return { gate, summaryLines: [] };
+    return { gate, summaryLines, interrupted: shutdownCause !== undefined && shutdownCause !== "timeout" };
   } finally {
     try {
-      fs.rmSync(markerPath, { force: true });
-    } catch {
-      // Ignore marker cleanup error.
+      if (reserved) {
+        try {
+          fs.rmSync(markerPath, { force: true });
+        } catch {
+          // Ignore marker cleanup error.
+        }
+        if (pgid === null) opts.db.releaseGateLock(realWorktree, gateId);
+      }
+    } finally {
+      for (const { signal, handler } of handlers) process.off(signal, handler);
     }
-    opts.db.releaseGateLock(realWorktree, gateId);
   }
 }
