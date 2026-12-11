@@ -127,8 +127,9 @@ export class ArbDatabase {
     this.arbHome = paths.arbHome;
     this.logsDir = paths.logsDir;
     this.db = new Database(paths.dbPath, { create: true });
-    this.db.exec("PRAGMA journal_mode = WAL;");
+    // Opening the WAL can itself contend with another arb process.
     this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec("PRAGMA journal_mode = WAL;");
     this.initSchema();
   }
 
@@ -256,6 +257,25 @@ export class ArbDatabase {
       .all(...params) as AttemptRecord[];
   }
 
+  listGates(projectSlug?: string, taskId?: string) {
+    const scope = "(?1 IS NULL OR g.project_slug = ?1) AND (?2 IS NULL OR g.task_id = ?2)";
+    type Summary = Pick<GateRecord, "gate_id" | "task_id" | "worktree" | "status" | "tree_hash" |
+      "exit_code" | "finished_at_ms" | "log_path" | "error_message"> & { missing_lock: number };
+    return this.db.query<Summary, [string | null, string | null]>(`
+      WITH recent AS (
+        SELECT g.rowid AS n FROM gates g WHERE ${scope} AND g.status != 'running'
+        ORDER BY g.rowid DESC LIMIT 10
+      )
+      SELECT g.gate_id, g.task_id, g.worktree, g.status, g.tree_hash, g.exit_code,
+             g.finished_at_ms, g.log_path, g.error_message,
+             (g.status = 'running' AND l.owner_id IS NULL) AS missing_lock
+      FROM gates g LEFT JOIN worktree_locks l ON l.lock_kind = 'gate'
+        AND l.worktree = g.worktree AND l.owner_id = g.gate_id
+      WHERE (g.status = 'running' AND ${scope}) OR g.rowid IN (SELECT n FROM recent)
+      ORDER BY g.rowid DESC
+    `).all(projectSlug ?? null, taskId ?? null).map(g => ({ ...g, missing_lock: !!g.missing_lock }));
+  }
+
   countCompletedColdReviews(projectSlug: string, taskId: string): number {
     const row = this.db
       .query(
@@ -310,12 +330,19 @@ export class ArbDatabase {
       if (isPidAlive(lock.pid)) continue;
       if (lock.lock_kind === "gate") {
         if (isProcessGroupAlive(lock.pgid)) continue;
-        this.db
-          .query(
+        this.db.transaction(() => {
+          const removed = this.db.query(
             `DELETE FROM worktree_locks
              WHERE worktree = ? AND lock_kind = ? AND owner_id = ? AND pid = ? AND pgid IS ?`,
-          )
-          .run(lock.worktree, lock.lock_kind, lock.owner_id, lock.pid, lock.pgid);
+          ).run(lock.worktree, lock.lock_kind, lock.owner_id, lock.pid, lock.pgid);
+          if (removed.changes !== 1) return;
+          // This is the reconciliation time. The build's actual exit is unknown.
+          this.db.query(
+            `UPDATE gates SET status = 'failed', exit_code = NULL, finished_at_ms = ?,
+              error_message = 'GATE_OWNER_LOST: owner and build group gone without a result'
+             WHERE gate_id = ? AND worktree = ? AND status = 'running'`,
+          ).run(Date.now(), lock.owner_id, lock.worktree);
+        }).immediate();
         continue;
       }
       const ownerAttempt = this.getAttempt(lock.owner_id);

@@ -1263,6 +1263,7 @@ ArbDatabase.prototype.recordGateStart = function(options) {
       expect(second.status).toBe(1);
       expect(second.stderr).toContain("GATE_LOCKED");
       expect(readLock()).toEqual(lock);
+      expect(recordedGate(lock.owner_id)?.status).toBe("running");
     }, { groupFile: build.ready });
   }, testTimeout);
 
@@ -1280,10 +1281,39 @@ ArbDatabase.prototype.recordGateStart = function(options) {
       process.kill(-pgid, "SIGKILL");
       await observe("orphaned build group to be reaped", () => !groupExists(pgid));
       expect(readLock()).toEqual(lock);
+      const beforeRetry = Date.now();
       expect(passingGate(["-C", sub]).status).toBe(0);
       expect(locks()).toEqual([]);
+      const lost = recordedGate(lock.owner_id)!;
+      expect(lost).toMatchObject({ status: "failed", exit_code: null });
+      expect(lost.error_message).toStartWith("GATE_OWNER_LOST:");
+      expect(lost.finished_at_ms).toBeGreaterThanOrEqual(beforeRetry);
     }, { groupFile: build.ready });
   }, testTimeout);
+
+  test("gate status: include older lockless records without rewriting them, scoped to task and project", () => {
+    const { gate } = JSON.parse(passingGate(["--task", "focus"]).stdout);
+    const db = new Database(dbPath());
+    try {
+      db.run("UPDATE gates SET status='running', exit_code=NULL, finished_at_ms=NULL WHERE gate_id=?", [gate.gate_id]);
+      for (let i = 0; i < 11; i++) {
+        db.run(`INSERT INTO gates (gate_id, task_id, project_slug, worktree, command, log_path, status, started_at_ms, finished_at_ms)
+                VALUES (?, 'focus', ?, ?, '[]', '', 'passed', ?, ?)`, [`done-${i}`, gate.project_slug, gate.worktree, i, i]);
+      }
+    } finally {
+      db.close();
+    }
+    expect(passingGate(["--task", "other"]).status).toBe(0);
+    expect(passingGate(["--task", "focus", "-C", nestedRoot()]).status).toBe(0);
+    const args = ["status", "--task", "focus"];
+    const { gates } = JSON.parse(runArb([...args, "--json"]).stdout);
+    expect(gates.map((g: GateRecord) => g.gate_id)).toEqual([
+      ...Array.from({ length: 10 }, (_, i) => `done-${10 - i}`), gate.gate_id,
+    ]);
+    expect(gates.at(-1)).toMatchObject({ status: "running", missing_lock: true, finished_at_ms: null });
+    expect(runArb(args).stdout).toContain("unverified (missing lock)");
+    expect(recordedGate(gate.gate_id)?.status).toBe("running");
+  });
 
   test("gate lock: stale status snapshot preserves bound group", async () => {
     const state = new ArbDatabase(arbHome);
@@ -1509,7 +1539,11 @@ exec "$ARB_TEST_WRITER_MOCK" "$@"
         expect(passingGate().status).toBe(0);
         expect(locks()).toMatchObject([{ lock_kind: "write", owner_id: writerId }]);
         fs.writeFileSync(writerRelease, "");
-        expect(runArb(["wait", writerId, "--timeout", "3", "--kill-on-timeout"]).status).toBe(0);
+        const waited = runArb(["wait", writerId, "--timeout", "3", "--kill-on-timeout"]);
+        expect(waited.status, JSON.stringify({
+          writerId, signal: waited.signal, error: waited.error?.message,
+          stdout: waited.stdout?.slice(-1500), stderr: waited.stderr?.slice(-1500),
+        })).toBe(0);
         expect(locks()).toEqual([]);
       } finally {
         const writer = locks().find((row) => row.lock_kind === "write");

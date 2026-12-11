@@ -1036,13 +1036,14 @@ function cmdStatus(flags: Record<string, string | boolean>): number {
     const taskId = typeof flags.task === "string" ? flags.task : undefined;
 
     const attempts = db.listAttempts({ projectSlug, taskId, limit: 30 });
+    const gates = db.listGates(projectSlug, taskId);
     const allLocks = db.db.query("SELECT * FROM worktree_locks").all() as { worktree: string }[];
     const locks = worktree
       ? allLocks.filter((lock) => overlappingTrees(lock.worktree, worktree))
       : allLocks;
 
     if (flags.json) {
-      process.stdout.write(`${JSON.stringify({ projectSlug, attempts, locks }, null, 2)}\n`);
+      process.stdout.write(`${JSON.stringify({ projectSlug, attempts, locks, gates }, null, 2)}\n`);
       return 0;
     }
 
@@ -1060,6 +1061,12 @@ function cmdStatus(flags: Record<string, string | boolean>): number {
     }
     if (attempts.length === 0) {
       lines.push(`  ${style.dim("(no attempts recorded)")}`);
+    }
+    if (gates.length) lines.push("", style.bold("Gates (unfinished and 10 recent finished)"));
+    for (const g of gates) {
+      const state = g.missing_lock ? "unverified (missing lock)" : g.status;
+      const reason = g.error_message?.split("\n", 1)[0]?.slice(0, 120);
+      lines.push(`  ${g.gate_id}  ${g.task_id}  ${state}  ${g.tree_hash.slice(0, 12)}  ${g.worktree}${reason ? "  " + reason : ""}`);
     }
 
     process.stdout.write(`${lines.join("\n")}\n`);

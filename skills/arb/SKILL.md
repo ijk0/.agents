@@ -5,18 +5,33 @@ description: "Orchestrates multi-engine coding, debugging and review with arb. U
 
 # Arbiter (`arb`) — Host Orchestrates, Workers Execute
 
+## Operating Principles
+
+- **Default to a single host.** Use swarm only when independent
+  work benefits from parallel ownership.
+- **Swarm coordinates. Arb executes.** The board owns assignments,
+  dependencies and rulings. Arb owns worker dispatch, execution,
+  review and gates.
+- **Keep one source of truth.** Git owns code and landing state.
+  Arb's SQLite database owns execution records. Never duplicate
+  runtime state in manually maintained ledgers.
+- **One external job, one observer, one managed wait.** Prefer
+  foreground arb commands. Never use repeated short polling loops.
+- **Collapse to a single owner when parallelism ends.** Reassess
+  ownership at every phase transition.
+- **Preserve independent review and verification.** Simplify
+  coordination without weakening correctness checks.
+
 ## Choose the execution mode
 
-- In an active Antigravity swarm using arb, read [the swarm procedure](references/agy-swarm.md)
-  before assigning or launching work. A member follows only its assigned role.
-  The procedure replaces the normal host/subagent assignment rules and sequences
-  the checks in section 4. Keep the existing routes, brief requirements, risk
-  rules, fix tiers and review cap. Never launch the same work in both modes.
-- If the user explicitly requests native swarm but no board is available, give
-  the entry prompt `/swarm Use the arb skill to <task>`. Do not create a second
-  swarm or claim that a normal arb run has a board.
-- Otherwise use the ordinary host workflow below. Keep routine single-slice
-  tasks here unless the user requests a swarm.
+- Default to one host for one writer, including sequential fixes. Independent
+  review and host gates already run through arb. Keep the risk-based checks.
+- Suggest native swarm for two or more independent slices that benefit from
+  separate owners. Respect explicit requests. The interactive entry point is
+  `/swarm Use the arb skill to <task>`.
+- In an active AGY swarm read [the swarm procedure](references/agy-swarm.md).
+  Reassess after each phase. If work becomes serial, give one existing member
+  the ordinary workflow. Keep the coordinator responsible for rulings.
 
   ## 1. Division of Labor
   
@@ -86,6 +101,7 @@ description: "Orchestrates multi-engine coding, debugging and review with arb. U
   ```
   
   ### Launch, Waiting & Quota Discipline
+  - Foreground `arb run` and `arb review` already wait. For a live detached job, use one managed `arb wait <id> --json`. Keep the task handle if the host returns asynchronously. Avoid short polling loops. On interruption check the original attempt before resuming observation.
   - **Never pipe `arb` launches through `tail`, `head`, or `grep`**: pipes buffer stdout until EOF and hide liveness. Full progress streams live to `<brief>.result.md` (grep material only — never read whole into host context); the final worker conclusion is written atomically to `<brief>.reply.md`.
   - **Empty-reply guard (`exit 3`)**: if an engine exits 0 without a final reply (`EMPTY_REPLY`), treat the thread as unfinished and inspect or `--resume`.
   - **Recovery after interruption**: replay `--submit` or pass `--recover` on `arb run`, or wait by `attempt-id` (`arb wait <id>`).
@@ -152,7 +168,11 @@ description: "Orchestrates multi-engine coding, debugging and review with arb. U
   
   ---
   
-  ## 5. Program-Scale Campaigns (>3 Dispatches)
+  ## 5. Program-Scale Campaigns
+
+  Use a campaign for multiple coordinated work units or migration waves.
+  Sequential attempts, retries and reviews on one change do not trigger one.
+  Keep the irreversible-operation rule below for every task.
   
   1. **Slice audits → frozen Manifest**: fan out parallel read-only `explore` dispatches across affected slices, then synthesize `<date>-MANIFEST.md` in the project briefs directory assigning each unit a wave and scope boundary. Every subsequent brief cites the manifest as authoritative.
   2. **Rulings rewrite in place, never append**: when a design ruling or review changes a requirement, rewrite that section cleanly in place (with a 1-line bottom `## Changelog` entry) instead of stacking contradictory "revised again" paragraphs.
