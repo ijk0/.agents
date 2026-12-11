@@ -1,10 +1,23 @@
-  ---
-  name: arb
-  description: "Lightweight multi-engine orchestration workflow (Fable-GPT discipline): the host session decomposes, dispatches, runs host gates, and adjudicates; Codex executes implementation/fixes on gpt-6.2-sol@max and read-only exploration/audits/reviews on gpt-6.2-astra@xhigh|max, with tiered fix verification and a hard 2-round review cap."
-  ---
-  
-  # Arbiter (`arb`) — Host Orchestrates, Workers Execute
-  
+---
+name: arb
+description: "Orchestrates multi-engine coding, debugging and review with arb. Use for explicit arb requests, including Antigravity /swarm with Codex workers and a reviewer. Routes implementation and fixes to Sol, exploration and review to Astra, with host gates, tiered fixes and a two-round review cap."
+---
+
+# Arbiter (`arb`) — Host Orchestrates, Workers Execute
+
+## Choose the execution mode
+
+- In an active Antigravity swarm using arb, read [the swarm procedure](references/agy-swarm.md)
+  before assigning or launching work. A member follows only its assigned role.
+  The procedure replaces the normal host/subagent assignment rules and sequences
+  the checks in section 4. Keep the existing routes, brief requirements, risk
+  rules, fix tiers and review cap. Never launch the same work in both modes.
+- If the user explicitly requests native swarm but no board is available, give
+  the entry prompt `/swarm Use the arb skill to <task>`. Do not create a second
+  swarm or claim that a normal arb run has a board.
+- Otherwise use the ordinary host workflow below. Keep routine single-slice
+  tasks here unless the user requests a swarm.
+
   ## 1. Division of Labor
   
   The host session's context window is the scarcest resource. Flooded with raw file dumps, build logs, or multi-round manual patching across compactions, decomposition and adjudication quality degrade rapidly.
@@ -14,7 +27,7 @@
     - **Implementation, multi-file refactors, debugging fixes, and ALL fix rounds on concurrency / lifecycle / state-machine code** → `arb run --role implement` (**`codex:gpt-6.2-sol@max`** by default). **Never** hand-patch complex state machines or lock ordering in the host session across review rounds.
     - **Read-only repo exploration, slice audits, design reviews, and cold-read diff reviews** → **`codex:gpt-6.2-astra`** (`xhigh` for routine `explore`/`audit`/`cold_review`; `max` for `design_review` and `arb review --important`).
     - **Host build/test gates** → `arb gate` on the host (unsandboxed, single build-tool mutex per worktree, full output logged to `~/.arb/logs/`, returning only exit status + bounded summary + optional `TEST-*.xml` freshness check).
-    - **Host subagents by exception only**: (1) an optional native read-only `reviewer` subagent (`agents/reviewer/SKILL.md`) as a cross-family second opinion on **important initial implementation waves only** (never on fix rounds or design reviews), or (2) host-only triage that worker sandboxes cannot reach.
+    - **Outside native swarm, use host subagents by exception only** for an optional native read-only `reviewer` (`agents/reviewer/SKILL.md`) on important initial implementation waves, or for host-only triage that worker sandboxes cannot reach. Never add a second opinion on fixes or design reviews.
   - **Honor explicit user engine/model choices** (`--codex`, `--engine`, `--model`, `--effort`, or `arb set role`).
   
   ### Git Worktree & Concurrency Rules
@@ -24,7 +37,7 @@
     git -C "$repo" worktree list --porcelain
     git -C "$repo" worktree add -b "$task_branch" "$task_tree" "$base"
     ```
-  - **At most one writable (`workspace-write`) worker and one `arb gate` per worktree at a time** (enforced automatically by `arb`, with dead-PID locks self-cleaned). Concurrent read-only tasks (`explore`, `audit`, `design_review`, `cold_review`) are unrestricted.
+  - **At most one writable (`workspace-write`) worker and one `arb gate` per worktree at a time**. These are separate locks. Freeze all writes on the candidate during verification. Parallelize read-only exploration, audits and design checks. Only one cold review may be in flight per worktree and task.
   - Report the task worktree and branch at handoff; merge or remove the worktree only within the user's requested scope.
   
   ---
