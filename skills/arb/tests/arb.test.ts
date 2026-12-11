@@ -1440,6 +1440,38 @@ ArbDatabase.prototype.recordGateStart = function(options) {
     expect(locks()).toEqual([]);
   });
 
+  test("gate launcher: command killed by SIGPIPE is reported like base", () => {
+    const result = runArb(gateArgs(["/bin/sh", "-c", "kill -PIPE $$"]));
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout).gate).toMatchObject({
+      status: "failed",
+      exit_code: 1,
+      error_message: "gate terminated by SIGPIPE",
+    });
+    expect(locks()).toEqual([]);
+  });
+
+  test("gate launcher: command that exits 141 keeps its exit code", () => {
+    const result = runArb(gateArgs(["/bin/sh", "-c", "exit 141"]));
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout).gate).toMatchObject({
+      status: "failed",
+      exit_code: 141,
+      error_message: "command exited with code 141",
+    });
+    expect(locks()).toEqual([]);
+  });
+
+  test("gate launcher: malformed target package.json does not reach the log", () => {
+    const target = nestedRoot();
+    fs.writeFileSync(path.join(target, "package.json"), '{\n<<<<<<< HEAD\n  "name": "left"\n=======\n  "name": "right"\n>>>>>>> other\n}\n');
+    const result = runArb(gateArgs(["/bin/sh", "-c", "echo gate-ok; pwd"], ["-C", target]));
+    expect(result.status).toBe(0);
+    const { gate } = JSON.parse(result.stdout);
+    expect(gate).toMatchObject({ status: "passed", exit_code: 0 });
+    expect(fs.readFileSync(gate.log_path, "utf8")).toBe(`gate-ok\n${target}\n`);
+  });
+
   test("gate lock: writer and gate locks are independent in both acquisition orders", async () => {
     const build = heldBuild();
     const writerReady = path.join(tempRoot, "writer.ready");

@@ -20,21 +20,22 @@ function failSpawn(error: unknown): never {
   const detail = error instanceof Error ? error.message : String(error);
   const code = (error as NodeJS.ErrnoException)?.code;
   const message = code && !detail.includes(code) ? `${code}: ${detail}` : detail;
-  fs.writeFileSync(4, message);
+  fs.writeFileSync(4, `spawn:${message}`);
   fs.writeFileSync(2, `${message}\n`);
   process.exit(1);
 }
 
-const [file, ...args] = process.argv.slice(2);
+const [cwd, file, ...args] = process.argv.slice(2);
 let command: ChildProcess;
 try {
-  command = spawn(file!, args, { cwd: process.cwd(), env: process.env, stdio: ["ignore", 1, 2] });
+  command = spawn(file!, args, { cwd, env: process.env, stdio: ["ignore", 1, 2] });
 } catch (error) {
   failSpawn(error);
 }
 command.once("error", failSpawn);
 command.once("exit", (code, signal) => {
   if (!signal) process.exit(code ?? 1);
+  fs.writeFileSync(4, `signal:${signal}`);
   try {
     process.removeAllListeners(signal);
     process.kill(process.pid, signal);

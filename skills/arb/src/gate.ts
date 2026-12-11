@@ -152,8 +152,8 @@ export async function runHostGate(opts: {
       try {
         const child = spawn(
           process.execPath,
-          ["--no-env-file", "--config=/dev/null", path.join(import.meta.dir, "gate-launcher.ts"), ...opts.commandArgs],
-          { cwd: runDir, env: process.env, detached: true, stdio: ["ignore", logFd, logFd, "pipe", "pipe"] },
+          ["--no-env-file", "--config=/dev/null", path.join(import.meta.dir, "gate-launcher.ts"), runDir, ...opts.commandArgs],
+          { cwd: "/", env: process.env, detached: true, stdio: ["ignore", logFd, logFd, "pipe", "pipe"] },
         );
         pgid = child.pid ?? null;
         const leaderExit = new Promise<void>((resolve) => {
@@ -220,12 +220,14 @@ export async function runHostGate(opts: {
             deadlineAt = undefined;
             if (timer !== undefined) clearTimeout(timer);
           }
-          if (pgid === null) {
+          if (pgid === null || child.exitCode !== null || child.signalCode !== null) {
             await leaderExit;
             const failure = await spawnFailure;
             if (failure) {
               exitCode = 1;
-              errorMessage = failure;
+              errorMessage = failure.startsWith("signal:")
+                ? `gate terminated by ${failure.slice("signal:".length)}`
+                : failure.replace(/^spawn:/, "");
             }
           }
         }
