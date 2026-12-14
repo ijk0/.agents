@@ -4,18 +4,19 @@ Harness-neutral skills, CLI control planes, and agent workflows shared across Co
 
 ## Structure
 
+- `rules/` -- canonical user-level global rules (`rules/AGENTS.md`) shared across LLM CLIs
 - `skills/` -- reusable task skills and CLI control planes:
   - `arb` -- vendor-agnostic multi-engine orchestration control plane (`~/.local/bin/arb` + portable `SKILL.md`)
   - `local-design` -- local `.dc.html` design canvas workflow and exporter
 - `agents/` -- reusable role workflows packaged as `SKILL.md` units (e.g. `reviewer`)
-- `sync.mjs` -- idempotently symlinks `skills/*` and `agents/*` into `~/.agents/skills/` (and `~/.claude/skills/`), links package `bin/*` executables into `~/.local/bin/`, and registers `/Users/<user>/.agents/skills` + `arb-quota-guard` lifecycle hooks in `~/.gemini/config/`
+- `sync.mjs` -- idempotently symlinks `skills/*` and `agents/*` into `~/.agents/skills/` (and `~/.claude/skills/`), links package `bin/*` executables into `~/.local/bin/`, symlinks `rules/AGENTS.md` into installed CLI global rule locations (`~/.gemini/config/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.pi/agent/AGENTS.md`, backing up any pre-existing unmanaged file to `.bak`), and registers `/Users/<user>/.agents/skills` + `arb-quota-guard` lifecycle hooks in `~/.gemini/config/`
 
 ## Sync & Test
 
 ```bash
 node sync.mjs
+node --test tests/sync.test.mjs skills/local-design/tests/seed.test.mjs skills/local-design/tests/browser.test.mjs
 bun test skills/arb/tests/arb.test.ts
-node --test skills/local-design/tests/seed.test.mjs skills/local-design/tests/browser.test.mjs
 ```
 
 ## Optional Antigravity Swarm with arb
