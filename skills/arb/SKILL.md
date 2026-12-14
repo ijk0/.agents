@@ -32,6 +32,8 @@ description: "Orchestrates multi-engine coding, debugging and review with arb. U
 - In an active AGY swarm read [the swarm procedure](references/agy-swarm.md).
   Reassess after each phase. If work becomes serial, give one existing member
   the ordinary workflow. Keep the coordinator responsible for rulings.
+- Review rounds, fix attempts, retries and build gates do not constitute 
+  independent work units and never justify creating additional swarm members on their own.
 
   ## 1. Division of Labor
   
@@ -40,7 +42,7 @@ description: "Orchestrates multi-engine coding, debugging and review with arb. U
   - **Keep trivial work in the host**: a lookup of a known symbol/line range (`grep -n`, bounded `read_file`) or a tiny self-contained edit that is cheaper to do and verify directly than to brief a worker.
   - **The host orchestrates; workers execute concrete heavy work**:
     - **Implementation, multi-file refactors, debugging fixes, and ALL fix rounds on concurrency / lifecycle / state-machine code** → `arb run --role implement` (**`codex:gpt-6.2-sol@max`** by default). **Never** hand-patch complex state machines or lock ordering in the host session across review rounds.
-    - **Read-only repo exploration, slice audits, design reviews, and cold-read diff reviews** → **`codex:gpt-6.2-astra`** (`xhigh` for routine `explore`/`audit`/`cold_review`; `max` for `design_review` and `arb review --important`).
+    - **Read-only repo exploration, slice audits, design reviews, and cold-read diff reviews** → **`codex:gpt-6.3-astra`** (`xhigh` for routine `explore`/`audit`/`cold_review`; `max` for `design_review` and `arb review --important`).
     - **Host build/test gates** → `arb gate` on the host (unsandboxed, single build-tool mutex per worktree, full output logged to `~/.arb/logs/`, returning only exit status + bounded summary + optional `TEST-*.xml` freshness check).
     - **Outside native swarm, use host subagents by exception only** for an optional native read-only `reviewer` (`agents/reviewer/SKILL.md`) on important initial implementation waves, or for host-only triage that worker sandboxes cannot reach. Never add a second opinion on fixes or design reviews.
   - **Honor explicit user engine/model choices** (`--codex`, `--engine`, `--model`, `--effort`, or `arb set role`).
@@ -113,12 +115,12 @@ description: "Orchestrates multi-engine coding, debugging and review with arb. U
   | :--- | :--- | :--- | :--- |
   | `implement` | `codex:gpt-6.2-sol@max` | `workspace-write` | Heavy implementation, refactors, test fixing, fix rounds |
   | `implement_fast` | `codex:gpt-6.2-sol@high` | `workspace-write` | Bounded smaller implementation tasks |
-  | `debug` | `codex:gpt-6.2-astra@max` | `read-only` | Root-cause diagnosis and reproduction design |
+  | `debug` | `codex:gpt-6.3-astra@max` | `read-only` | Root-cause diagnosis and reproduction design |
   | `debug_fix` | `codex:gpt-6.2-sol@max` | `workspace-write` | Bug fix implementation with regression test |
-  | `explore` | `codex:gpt-6.2-astra@xhigh` | `read-only` | Repo slicing, evidence gathering, spec extraction |
-  | `audit` | `codex:gpt-6.2-astra@xhigh` | `read-only` | Read-only architectural or slice audit |
-  | `design_review` | `codex:gpt-6.2-astra@max` | `read-only` | Step-0 contract-table & architecture review before coding |
-  | `cold_review` | `codex:gpt-6.2-astra@xhigh` (`max` on `--important`) | `read-only` | Independent cold-read diff review (`arb review`) |
+  | `explore` | `codex:gpt-6.3-astra@xhigh` | `read-only` | Repo slicing, evidence gathering, spec extraction |
+  | `audit` | `codex:gpt-6.3-astra@xhigh` | `read-only` | Read-only architectural or slice audit |
+  | `design_review` | `codex:gpt-6.3-astra@max` | `read-only` | Step-0 contract-table & architecture review before coding |
+  | `cold_review` | `codex:gpt-6.3-astra@xhigh` (`max` on `--important`) | `read-only` | Independent cold-read diff review (`arb review`) |
   
   ---
   
@@ -149,7 +151,7 @@ description: "Orchestrates multi-engine coding, debugging and review with arb. U
   ## 4. Standard Heavy-Task Flow & Anti-Churn Convergence Rules
   
   1. **Step 0 — Design Review (concurrency, lifecycle, or shared-authority modules only)**:
-     Before writing code, run `arb run --role design_review` (`gpt-6.2-astra@max`) on the implementation brief and its Contract Table to catch races, missing invalidation rows, and contradictory rules upfront. Fold findings into the brief once, then implement. (One upfront design review replaces 5–8 rounds of post-code whack-a-mole.)
+     Before writing code, run `arb run --role design_review` (`gpt-6.3-astra@max`) on the implementation brief and its Contract Table to catch races, missing invalidation rows, and contradictory rules upfront. Fold findings into the brief once, then implement. (One upfront design review replaces 5–8 rounds of post-code whack-a-mole.)
   2. **Step 1 — Implement**:
      Dispatch `arb run --role implement` (`gpt-6.2-sol@max`) in the task worktree. On completion, read `<brief>.reply.md` (never `.result.md`).
   3. **Step 2 — Parallel Checks**:

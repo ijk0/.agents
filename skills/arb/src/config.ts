@@ -56,9 +56,9 @@ export const ROUTE_PRESETS: Record<string, string> = {
   "codex-sol-max": "codex:gpt-6.2-sol@max",
   "codex-sol-xhigh": "codex:gpt-6.2-sol@xhigh",
   "codex-sol-high": "codex:gpt-6.2-sol@high",
-  "codex-astra-max": "codex:gpt-6.2-astra@max",
-  "codex-astra-xhigh": "codex:gpt-6.2-astra@xhigh",
-  "codex-astra-high": "codex:gpt-6.2-astra@high",
+  "codex-astra-max": "codex:gpt-6.3-astra@max",
+  "codex-astra-xhigh": "codex:gpt-6.3-astra@xhigh",
+  "codex-astra-high": "codex:gpt-6.3-astra@high",
   // Official Claude Code CLI
   "claude-sonnet-max": "claude:claude-sonnet-5-5@max",
   "claude-opus-max": "claude:claude-opus-5-5@max",
@@ -69,8 +69,8 @@ export const ROUTE_PRESETS: Record<string, string> = {
   "agy-sonnet-high": "agy:claude-sonnet-5-5-high",
   // Pi CLI (backup & third-party relays)
   "pi-sol-max": "pi:openai/gpt-6.2-sol@max",
-  "pi-astra-max": "pi:openai/gpt-6.2-astra@max",
-  "pi-astra-xhigh": "pi:openai/gpt-6.2-astra@xhigh",
+  "pi-astra-max": "pi:openai/gpt-6.3-astra@max",
+  "pi-astra-xhigh": "pi:openai/gpt-6.3-astra@xhigh",
   "pi-sonnet-max": "pi:anthropic/claude-sonnet-5-5@max",
   "pi-opus-max": "pi:anthropic/claude-opus-5-5@max",
   "pi-deepseek-flash": "pi:deepseek/deepseek-flash@high",
@@ -304,7 +304,7 @@ export function validateHostPreset(name: string, preset: HostPreset): HostPreset
   if (preset.cli === "pi") {
     if (!preset.model.includes("/")) {
       throw new ConfigValidationError(
-        `host "${name}": pi model "${preset.model}" must include provider prefix (e.g. "openai/gpt-6.2-astra")`,
+        `host "${name}": pi model "${preset.model}" must include provider prefix (e.g. "openai/gpt-6.3-astra")`,
       );
     }
     if (!(PI_ALLOWED_EFFORTS as readonly string[]).includes(preset.effort)) {
@@ -318,28 +318,28 @@ export function validateHostPreset(name: string, preset: HostPreset): HostPreset
 }
 
 // Fable-GPT division of labor by default:
-// Codex gpt-6.2-sol@max executes writes/fixes; Codex gpt-6.2-astra@xhigh|max executes exploration/reviews.
+// Codex gpt-6.2-sol@max executes writes/fixes; Codex gpt-6.3-astra@xhigh|max executes exploration/reviews.
 export function defaultConfig(): ArbConfig {
   return {
     default_host: "agy-carbon",
     hosts: {
       "agy-carbon": { cli: "agy", model: "gemini-4-carbon", effort: "high" },
       "agy-neon": { cli: "agy", model: "gemini-4-neon", effort: "xhigh" },
-      "codex-astra": { cli: "codex", model: "gpt-6.2-astra", effort: "high" },
+      "codex-astra": { cli: "codex", model: "gpt-6.3-astra", effort: "high" },
       "codex-sol": { cli: "codex", model: "gpt-6.2-sol", effort: "high" },
       "claude-opus": { cli: "claude", model: "claude-opus-5-5", effort: "high" },
-      "pi-astra": { cli: "pi", model: "openai/gpt-6.2-astra", effort: "high" },
+      "pi-astra": { cli: "pi", model: "openai/gpt-6.3-astra", effort: "high" },
       "pi-opus": { cli: "pi", model: "anthropic/claude-opus-5-5", effort: "high" },
     },
     roles: {
       implement: { engine: "codex", model: "gpt-6.2-sol", effort: "max", sandbox: "workspace-write" },
       implement_fast: { engine: "codex", model: "gpt-6.2-sol", effort: "high", sandbox: "workspace-write" },
-      debug: { engine: "codex", model: "gpt-6.2-astra", effort: "max", sandbox: "read-only" },
+      debug: { engine: "codex", model: "gpt-6.3-astra", effort: "max", sandbox: "read-only" },
       debug_fix: { engine: "codex", model: "gpt-6.2-sol", effort: "max", sandbox: "workspace-write" },
-      explore: { engine: "codex", model: "gpt-6.2-astra", effort: "xhigh", sandbox: "read-only" },
-      audit: { engine: "codex", model: "gpt-6.2-astra", effort: "xhigh", sandbox: "read-only" },
-      design_review: { engine: "codex", model: "gpt-6.2-astra", effort: "max", sandbox: "read-only" },
-      cold_review: { engine: "codex", model: "gpt-6.2-astra", effort: "xhigh", sandbox: "read-only" },
+      explore: { engine: "codex", model: "gpt-6.3-astra", effort: "xhigh", sandbox: "read-only" },
+      audit: { engine: "codex", model: "gpt-6.3-astra", effort: "xhigh", sandbox: "read-only" },
+      design_review: { engine: "codex", model: "gpt-6.3-astra", effort: "max", sandbox: "read-only" },
+      cold_review: { engine: "codex", model: "gpt-6.3-astra", effort: "xhigh", sandbox: "read-only" },
       cross_review: parseRouteShorthand("claude-sonnet-max", "read-only"),
     },
   };

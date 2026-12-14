@@ -74,7 +74,7 @@ beforeEach(() => {
 import fs from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "debug" && args[1] === "models" && args.includes("--bundled")) {
-  console.log(JSON.stringify({ models: [{ slug: "gpt-6.2-sol" }, { slug: "gpt-6.2-astra" }] }));
+  console.log(JSON.stringify({ models: [{ slug: "gpt-6.2-sol" }, { slug: "gpt-6.3-astra" }] }));
   process.exit(0);
 }
 const stdin = await new Response(Bun.stdin.stream()).text();
@@ -206,19 +206,19 @@ describe("arb streamlined Fable-GPT orchestration", () => {
     });
     expect(data.config.roles.explore).toEqual({
       engine: "codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       effort: "xhigh",
       sandbox: "read-only",
     });
     expect(data.config.roles.design_review).toEqual({
       engine: "codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       effort: "max",
       sandbox: "read-only",
     });
     expect(data.config.roles.cold_review).toEqual({
       engine: "codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       effort: "xhigh",
       sandbox: "read-only",
     });
@@ -242,7 +242,7 @@ describe("arb streamlined Fable-GPT orchestration", () => {
         "--json",
       ],
       {
-        MOCK_OBSERVED_MODEL: "gpt-6.2-astra-internal-20261201",
+        MOCK_OBSERVED_MODEL: "gpt-6.3-astra-internal-20261201",
         MOCK_REPLY: "## P0\n- Fix epoch ABA check before implementing.\n(Free-form design review without marker)",
       },
       "# Design Review\nCheck the contract table.\n",
@@ -253,7 +253,7 @@ describe("arb streamlined Fable-GPT orchestration", () => {
     const att = payload.attempts[0];
     expect(att.status).toBe("completed");
     expect(att.verdict).toBeNull();
-    expect(att.observed_model).toBe("gpt-6.2-astra-internal-20261201");
+    expect(att.observed_model).toBe("gpt-6.3-astra-internal-20261201");
     expect(fs.readFileSync(att.reply_path, "utf8")).toContain("Fix epoch ABA check");
   });
 
