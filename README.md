@@ -5,6 +5,7 @@ Harness-neutral skills, CLI control planes, and agent workflows shared across Co
 ## Structure
 
 - `rules/` -- canonical user-level global rules (`rules/AGENTS.md`) shared across LLM CLIs
+- `mcp/` -- personal stdio server registrations for Codex, Claude Code and Antigravity (separate opt-in sync)
 - `skills/` -- reusable task skills and CLI control planes:
   - `arb` -- vendor-agnostic multi-engine orchestration control plane (`~/.local/bin/arb` + portable `SKILL.md`)
   - `local-design` -- local `.dc.html` design canvas workflow and exporter
@@ -18,6 +19,36 @@ node sync.mjs
 node --test tests/sync.test.mjs skills/local-design/tests/seed.test.mjs skills/local-design/tests/browser.test.mjs
 bun test skills/arb/tests
 ```
+
+## Personal MCP servers
+
+Edit [mcp/servers.json](mcp/servers.json) and run from the repository root:
+
+```sh
+bun mcp/sync.mjs           # preview only
+bun mcp/sync.mjs --apply   # apply through the installed clients' native CLIs
+bun test mcp/sync.test.mjs # integration tests: real codex, claude, agy; temporary HOME
+```
+
+Each entry has `enabled`, `clients` (a subset of `codex`, `claude`, `agy`),
+`command` and `args`. Use a command on PATH or an absolute path. A leading
+`~/` expands in commands and arguments. Keep keys and tokens out of this
+file, including arguments. Use a local executable that retrieves credentials
+when needed. HTTP, plugin and project registrations stay with the client.
+
+The Blender entry starts disabled. Keep third-party checkouts under
+`~/Projects/github/mcp/`. Build `rust-blender-mcp` with `cargo build --release`
+in its checkout and run `./target/release/rust-blender-mcp install` there to
+install its Blender extension before enabling the entry. Sync only registers
+the command; it does not build the checkout or start Blender.
+
+Sync targets the default user files (`~/.codex/config.toml`, `~/.claude.json`,
+`~/.gemini/config/mcp_config.json`). The `DOT_AGENTS_MCP` environment entry
+records a fingerprint of each managed command. Disabling a server, removing
+a client or deleting an entry prunes only managed registrations on apply.
+Conflicting names and manual edits stop the sync. Preview again after any
+CLI failure: changes are applied one registration at a time. The regular
+`node sync.mjs` command leaves MCP untouched.
 
 ## Arb token usage
 

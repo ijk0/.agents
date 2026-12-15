@@ -1,0 +1,8 @@
+{
+  "blender": {
+    "enabled": false,
+    "clients": ["codex", "claude", "agy"],
+    "command": "~/Projects/github/mcp/rust-blender-mcp/target/release/rust-blender-mcp",
+    "args": []
+  }
+}
