@@ -149,11 +149,13 @@ export interface CodexStreamState {
   turnFailure: string | null;
 }
 
-export function createCodexStreamTracker(opts: {
+interface CodexStreamOptions {
   maxSummaryBytes: number;
   initialSessionId?: string | null;
   onSession?: (sessionId: string, observedModel: string | null) => void;
-}) {
+}
+
+export function createCodexStreamTracker(opts: CodexStreamOptions) {
   let engineSessionId: string | null = opts.initialSessionId ?? null;
   let observedModel: string | null = null;
   let lastStreamReply = "";
@@ -260,10 +262,21 @@ export function createCodexStreamTracker(opts: {
       }
     }
 
-    if (sessionUpdated && engineSessionId) {
-      opts.onSession?.(engineSessionId, observedModel);
-    }
+    const lines = consumeEvent(type, ev, trimmed);
+    if (!sessionUpdated || !engineSessionId || !opts.onSession) return lines;
 
+    // finalizeAttempt persists the snapshot again, even if this early write fails.
+    try {
+      opts.onSession(engineSessionId, observedModel);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const { text } = truncateUtf8Bytes(message.replace(/\s+/g, " ").trim(), opts.maxSummaryBytes);
+      lines.push(`[arb:codex] session update failed: ${text}`);
+    }
+    return lines;
+  };
+
+  const consumeEvent = (type: string, ev: Record<string, unknown>, trimmed: string): string[] => {
     const item =
       ev.item && typeof ev.item === "object" ? (ev.item as Record<string, unknown>) : null;
     if (item) {
@@ -365,6 +378,76 @@ export function createCodexStreamTracker(opts: {
   };
 }
 
+export function createCodexOutput(opts: CodexStreamOptions & {
+  resultPath: string;
+  lastMsgFile: string;
+}) {
+  const { resultPath, lastMsgFile } = opts;
+  const tracker = createCodexStreamTracker(opts);
+  const stderrChunks: string[] = [];
+  let stdoutBuf = "";
+
+  function flushJsonLine(line: string) {
+    for (const entry of tracker.consumeLine(line)) appendResultLine(resultPath, entry);
+  }
+
+  function onStdout(chunk: Buffer) {
+    stdoutBuf += chunk.toString("utf8");
+    const lines = stdoutBuf.split(/\r?\n/);
+    stdoutBuf = lines.pop() ?? "";
+    for (const line of lines) flushJsonLine(line);
+  }
+
+  function onStderr(chunk: Buffer) {
+    const text = chunk.toString("utf8");
+    stderrChunks.push(text);
+    for (const line of text.split(/\r?\n/)) {
+      if (line.trim()) appendResultLine(resultPath, `[codex:stderr] ${line}`);
+    }
+  }
+
+  function finish(exitCode: number): EngineRunResult {
+    if (stdoutBuf.trim()) flushJsonLine(stdoutBuf);
+    const state = tracker.snapshot();
+    let replyText = "";
+    if (fs.existsSync(lastMsgFile)) {
+      replyText = fs.readFileSync(lastMsgFile, "utf8").trim();
+      try {
+        fs.rmSync(lastMsgFile, { force: true });
+      } catch {
+        // Ignore cleanup error.
+      }
+    }
+    if (!replyText && state.lastStreamReply) {
+      replyText = state.lastStreamReply.trim();
+    }
+
+    const errorMessage =
+      state.turnFailure ||
+      (exitCode !== 0
+        ? stderrChunks.join("").trim().slice(-600) || `codex exited with code ${exitCode}`
+        : state.sawJsonEvent && !state.turnCompleted && !replyText
+          ? "Codex stream ended without turn.completed"
+          : null);
+    const finalExit = exitCode || (errorMessage ? 1 : 0);
+
+    appendResultLine(
+      resultPath,
+      `[arb:codex] done exit=${finalExit} session=${state.engineSessionId ?? "none"} observed=${state.observedModel ?? "unknown"}`,
+    );
+
+    return {
+      exitCode: finalExit,
+      replyText,
+      engineSessionId: state.engineSessionId,
+      observedModel: state.observedModel,
+      errorMessage,
+    };
+  }
+
+  return { onStdout, onStderr, finish };
+}
+
 export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
   const codexBin = resolveExecutable("ARB_CODEX_BIN", "codex");
   const isWrite = ctx.permissionMode === "workspace-write";
@@ -461,18 +544,13 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
       `[arb:codex] spawn ${codexBin} (model=${ctx.model}, effort=${ctx.effort}, mode=${ctx.permissionMode}${lineageTag})`,
     );
 
-    const tracker = createCodexStreamTracker({
+    const output = createCodexOutput({
+      resultPath: ctx.resultPath,
+      lastMsgFile,
       maxSummaryBytes: summaryMaxBytes,
       initialSessionId: ctx.resumeSessionId ?? null,
       onSession: ctx.onSession,
     });
-    const stderrChunks: string[] = [];
-
-    const flushJsonLine = (line: string) => {
-      for (const outLine of tracker.consumeLine(line)) {
-        appendResultLine(ctx.resultPath, outLine);
-      }
-    };
 
     const exitCode = await new Promise<number>((resolve, reject) => {
       const child = spawn(codexBin, args, {
@@ -489,64 +567,13 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
       child.stdin.write(promptText);
       child.stdin.end();
 
-      let stdoutBuf = "";
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdoutBuf += chunk.toString("utf8");
-        const lines = stdoutBuf.split(/\r?\n/);
-        stdoutBuf = lines.pop() ?? "";
-        for (const ln of lines) flushJsonLine(ln);
-      });
-
-      child.stderr.on("data", (chunk: Buffer) => {
-        const txt = chunk.toString("utf8");
-        stderrChunks.push(txt);
-        for (const ln of txt.split(/\r?\n/)) {
-          if (ln.trim()) appendResultLine(ctx.resultPath, `[codex:stderr] ${ln}`);
-        }
-      });
-
+      child.stdout.on("data", output.onStdout);
+      child.stderr.on("data", output.onStderr);
       child.on("error", reject);
-      child.on("close", (code) => {
-        if (stdoutBuf.trim()) flushJsonLine(stdoutBuf);
-        resolve(code ?? 1);
-      });
+      child.on("close", (code) => resolve(code ?? 1));
     });
 
-    const state = tracker.snapshot();
-    let replyText = "";
-    if (fs.existsSync(lastMsgFile)) {
-      replyText = fs.readFileSync(lastMsgFile, "utf8").trim();
-      try {
-        fs.rmSync(lastMsgFile, { force: true });
-      } catch {
-        // Ignore cleanup error.
-      }
-    }
-    if (!replyText && state.lastStreamReply) {
-      replyText = state.lastStreamReply.trim();
-    }
-
-    const errorMessage =
-      state.turnFailure ||
-      (exitCode !== 0
-        ? stderrChunks.join("").trim().slice(-600) || `codex exited with code ${exitCode}`
-        : state.sawJsonEvent && !state.turnCompleted && !replyText
-          ? "Codex stream ended without turn.completed"
-          : null);
-    const finalExit = exitCode || (errorMessage ? 1 : 0);
-
-    appendResultLine(
-      ctx.resultPath,
-      `[arb:codex] done exit=${finalExit} session=${state.engineSessionId ?? "none"} observed=${state.observedModel ?? "unknown"}`,
-    );
-
-    return {
-      exitCode: finalExit,
-      replyText,
-      engineSessionId: state.engineSessionId,
-      observedModel: state.observedModel,
-      errorMessage,
-    };
+    return output.finish(exitCode);
   } finally {
     if (scratchDir) {
       try {

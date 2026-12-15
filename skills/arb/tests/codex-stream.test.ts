@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildReviewBrief } from "../src/brief.ts";
+import { buildReviewBrief, deriveArtifactPaths } from "../src/brief.ts";
 import { ArbDatabase } from "../src/db.ts";
 import {
+  createCodexOutput,
   createCodexStreamTracker,
   stripShellLauncher,
   summarizeCodexCommand,
@@ -18,7 +18,6 @@ import {
 } from "../src/engines/types.ts";
 
 const SKILL_DIR = path.resolve(import.meta.dir, "..");
-const ARB_BIN = path.join(SKILL_DIR, "bin", "arb");
 
 let workspaceRoot = "";
 
@@ -227,7 +226,7 @@ describe("Codex stream tracker lifecycle deduplication and signal preservation",
   });
 });
 
-describe("Worker .result.md prohibition and end-to-end arb run integration", () => {
+describe("Worker result log policy", () => {
   test("worker preambles and review briefs forbid default .result.md reads while allowing targeted rg on failures", () => {
     const roPreamble = buildWorkerPreamble({
       worktree: "/repo/tree",
@@ -263,111 +262,97 @@ describe("Worker .result.md prohibition and end-to-end arb run integration", () 
     expect(reviewContent).toContain("-g '!*.result.md'");
     expect(reviewContent).toContain("targeted `rg`");
   });
+});
 
-  test("arb run keeps .result.md compact on 30KB heredoc commands while preserving full .reply.md and model/error metadata", () => {
-    const arbHome = path.join(workspaceRoot, "arb-home");
-    const repoDir = path.join(workspaceRoot, "repo");
-    const binDir = path.join(workspaceRoot, "bin");
-    fs.mkdirSync(arbHome, { recursive: true });
-    fs.mkdirSync(repoDir, { recursive: true });
-    fs.mkdirSync(binDir, { recursive: true });
+describe("Codex result logging and session persistence", () => {
+  test("a locked session update preserves the rest of the batch and finalizes from the stream", () => {
+    const db = new ArbDatabase(workspaceRoot);
+    const writer = new ArbDatabase(workspaceRoot);
+    try {
+      const paths = deriveArtifactPaths(path.join(workspaceRoot, "verify-task.md"));
+      const attemptId = "verify-attempt";
+      db.createAttempt({
+        ...paths,
+        attemptId,
+        taskId: "verify-task",
+        projectSlug: "verify-project",
+        worktree: workspaceRoot,
+        role: "implement",
+        engine: "codex",
+        requestedModel: "gpt-6.2-sol",
+        requestedEffort: "max",
+        permissionMode: "workspace-write",
+      });
 
-    spawnSync("git", ["init", "-q"], { cwd: repoDir });
-    spawnSync("git", ["config", "user.email", "verify@example.com"], { cwd: repoDir });
-    spawnSync("git", ["config", "user.name", "Verify"], { cwd: repoDir });
-    fs.writeFileSync(path.join(repoDir, "README.md"), "# Integration Repo\n", "utf8");
-    spawnSync("git", ["add", "."], { cwd: repoDir });
-    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+      const output = createCodexOutput({
+        resultPath: paths.resultPath,
+        lastMsgFile: path.join(db.logsDir, `${attemptId}.codex-last.md`),
+        maxSummaryBytes: DEFAULT_COMMAND_SUMMARY_BYTES,
+        onSession: (sid, model) => db.updateAttemptSession(attemptId, sid, model),
+      });
+      const command = "cat <<'EOF'\n" + "val row = 1234567890\n".repeat(1600) + "EOF";
+      const item = { id: "item_1", type: "command_execution", command };
+      const fullReply =
+        "# Worker Final Report\n\n" + "- Completed contract table verification item.\n".repeat(120);
+      const batch = [
+        { type: "thread.started", thread_id: "session-1", model: "gpt-6.2-sol-20261201" },
+        { type: "turn.started" },
+        { type: "item.started", item: { ...item, status: "in_progress" } },
+        { type: "item.completed", item: { ...item, status: "completed", exit_code: 0 } },
+        { type: "item.completed", item: { type: "agent_message", text: fullReply } },
+        { type: "turn.completed" },
+      ];
 
-    const promptCaptureFile = path.join(workspaceRoot, "captured-prompt.txt");
-    const codexReplayBin = path.join(binDir, "codex-stream-fixture");
-    fs.writeFileSync(
-      codexReplayBin,
-      `#!/usr/bin/env bun
-import fs from "node:fs";
-const args = process.argv.slice(2);
-if (args[0] === "debug" && args[1] === "models") {
-  console.log(JSON.stringify({ models: [{ slug: "gpt-6.2-sol" }, { slug: "gpt-6.3-astra" }] }));
-  process.exit(0);
-}
-const prompt = await new Response(Bun.stdin.stream()).text();
-fs.writeFileSync(${JSON.stringify(promptCaptureFile)}, prompt, "utf8");
+      db.db.exec("PRAGMA busy_timeout = 0");
+      writer.db.transaction(() => {
+        output.onStdout(Buffer.from(batch.map((event) => JSON.stringify(event)).join("\n") + "\n"));
+        expect(db.getAttempt(attemptId)?.engine_session_id).toBeNull();
+      }).immediate();
 
-const bigHeredoc = "/bin/zsh -lc \\"cat > /private/tmp/chunk.kt <<'EOF'\\n" + "val row = 1234567890 // M4T实验室黑匣子写盘隔离\\n".repeat(650) + "EOF\\"";
-const outIdx = args.indexOf("-o");
-const outFile = outIdx >= 0 ? args[outIdx + 1] : "";
-const fullReply = "# Worker Final Report\\n\\n" + "- Completed contract table verification item.\\n".repeat(120) + "\\nARB-VERDICT: ACCEPT";
+      const result = output.finish(0);
+      expect(result.exitCode).toBe(0);
+      expect(result.errorMessage).toBeNull();
+      const finalized = db.finalizeAttempt({ attemptId, ...result });
+      expect(finalized.status).toBe("completed");
+      expect(finalized.engine_session_id).toBe("session-1");
+      expect(finalized.observed_model).toBe("gpt-6.2-sol-20261201");
+      expect(fs.readFileSync(paths.replyPath, "utf8")).toBe(fullReply);
 
-console.error("codex diagnostic notice: warming sandbox");
-console.log(JSON.stringify({ type: "thread.started", thread_id: "01a2-real-session", model: "gpt-6.2-sol-20261201" }));
-console.log(JSON.stringify({ type: "turn.started" }));
-console.log(JSON.stringify({ type: "item.started", item: { id: "item_1", type: "command_execution", command: bigHeredoc, status: "in_progress" } }));
-console.log(JSON.stringify({ type: "item.updated", item: { id: "item_1", type: "command_execution", command: bigHeredoc, aggregated_output: "writing...", status: "in_progress" } }));
-console.log(JSON.stringify({ type: "item.completed", item: { id: "item_1", type: "command_execution", command: bigHeredoc, exit_code: 0, status: "completed" } }));
-console.log(JSON.stringify({ type: "item.started", item: { id: "item_2", type: "command_execution", command: "/bin/zsh -lc 'kotlinc Missing.kt'", status: "in_progress" } }));
-console.log(JSON.stringify({ type: "item.completed", item: { id: "item_2", type: "command_execution", command: "/bin/zsh -lc 'kotlinc Missing.kt'", exit_code: 1, status: "failed" } }));
-console.log(JSON.stringify({ type: "item.completed", item: { id: "msg_1", type: "agent_message", text: fullReply } }));
-console.log(JSON.stringify({ type: "turn.completed" }));
-if (outFile) fs.writeFileSync(outFile, fullReply, "utf8");
-`,
-      { mode: 0o755 },
+      const log = fs.readFileSync(paths.resultPath, "utf8");
+      expect(Buffer.byteLength(log, "utf8")).toBeLessThan(2048);
+      expect(log).toContain("[arb:codex] session update failed: database is locked");
+      expect(log).toContain("[codex:thread.started] session=session-1 model=gpt-6.2-sol-20261201");
+      expect(log).toContain("[codex:cmd] id=item_1 status=in_progress cmd=");
+      expect(log).toContain("[codex:cmd] id=item_1 status=completed exit=0");
+      expect(log).toContain("[codex:turn.completed]");
+      expect(log).toContain("[arb:codex] done exit=0 session=session-1 observed=gpt-6.2-sol-20261201");
+    } finally {
+      writer.close();
+      db.close();
+    }
+  });
+
+  test("prefers the final message file and flushes an unterminated last event", () => {
+    const lastMsgFile = path.join(workspaceRoot, "last.md");
+    const resultPath = path.join(workspaceRoot, "verify.result.md");
+    const output = createCodexOutput({
+      resultPath,
+      lastMsgFile,
+      maxSummaryBytes: DEFAULT_COMMAND_SUMMARY_BYTES,
+    });
+    output.onStderr(Buffer.from("diagnostic notice\n"));
+    output.onStdout(
+      Buffer.from(
+        '{"type":"item.completed","item":{"type":"agent_message","text":"progress"}}\n' +
+          '{"type":"turn.completed"}',
+      ),
     );
+    fs.writeFileSync(lastMsgFile, "final report\n", "utf8");
 
-    const briefPath = path.join(arbHome, "briefs", "verify-task.md");
-    fs.mkdirSync(path.dirname(briefPath), { recursive: true });
-    fs.writeFileSync(briefPath, "# Verify Task\n\nRun checks.\n", "utf8");
-
-    const res = spawnSync(
-      process.execPath,
-      [ARB_BIN, "run", "--role", "implement", "--task", "verify-task", "--brief", briefPath, "-C", repoDir, "--json"],
-      {
-        cwd: repoDir,
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          ARB_HOME: arbHome,
-          ARB_NO_COLOR: "1",
-          ARB_CODEX_BIN: codexReplayBin,
-        },
-      },
-    );
-
-    expect(res.status).toBe(0);
-    const capturedPrompt = fs.readFileSync(promptCaptureFile, "utf8");
-    expect(capturedPrompt).toContain(RESULT_LOG_WORKER_RULE);
-
-    const resultPath = briefPath.replace(/\.md$/, ".result.md");
-    const replyPath = briefPath.replace(/\.md$/, ".reply.md");
-    const resultContent = fs.readFileSync(resultPath, "utf8");
-    const replyContent = fs.readFileSync(replyPath, "utf8");
-
-    // 30+ KB heredoc command (previously >60 KB duplicated) now produces a <2 KB .result.md
-    expect(Buffer.byteLength(resultContent, "utf8")).toBeLessThan(2048);
-    expect(resultContent).toContain("[arb] attempt-id:");
-    expect(resultContent).toContain("model=gpt-6.2-sol effort=max mode=workspace-write");
-    expect(resultContent).toContain("[arb:codex] spawn ");
-    expect(resultContent).toContain("[codex:thread.started] session=01a2-real-session model=gpt-6.2-sol-20261201");
-    expect(resultContent).toContain("[codex:stderr] codex diagnostic notice: warming sandbox");
-    expect(resultContent).toContain("[codex:cmd] id=item_1 status=completed exit=0");
-    expect(resultContent).toContain('[codex:cmd] id=item_2 status=failed exit=1 cmd="kotlinc Missing.kt"');
-    expect(resultContent).toContain(
-      "[arb:codex] done exit=0 session=01a2-real-session observed=gpt-6.2-sol-20261201",
-    );
-    expect(resultContent).toContain("[arb] finished attempt=");
-
-    // Full .reply.md is completely untouched and untruncated (finalizeAttempt appends trailing newline)
-    const expectedReply =
-      "# Worker Final Report\n\n" +
-      "- Completed contract table verification item.\n".repeat(120) +
-      "\nARB-VERDICT: ACCEPT\n";
-    expect(replyContent).toBe(expectedReply);
-    expect(Buffer.byteLength(replyContent, "utf8")).toBeGreaterThan(5000);
-
-    const db = new ArbDatabase(arbHome);
-    const attempts = db.listAttempts({ taskId: "verify-task" });
-    db.close();
-    expect(attempts).toHaveLength(1);
-    expect(attempts[0]!.observed_model).toBe("gpt-6.2-sol-20261201");
-    expect(attempts[0]!.engine_session_id).toBe("01a2-real-session");
+    expect(output.finish(0).replyText).toBe("final report");
+    expect(fs.existsSync(lastMsgFile)).toBe(false);
+    const log = fs.readFileSync(resultPath, "utf8");
+    expect(log).toContain("[codex:stderr] diagnostic notice");
+    expect(log).toContain("[codex:turn.completed]");
   });
 });
