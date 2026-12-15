@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
 import {
+  buildWorkerPreamble,
   parseFinalObject,
   resolveExecutable,
   type EngineRunContext,
@@ -15,10 +16,10 @@ export async function runClaudeEngine(ctx: EngineRunContext): Promise<EngineRunR
   const briefRaw = fs.readFileSync(ctx.briefPath, "utf8");
   const sessionId = ctx.resumeSessionId ?? randomUUID();
 
-  const preamble =
-    ctx.permissionMode === "read-only"
-      ? `[Workspace: ${ctx.worktree}] [Mode: STRICT READ-ONLY -- do not modify repository files; write temporary compiler/test probe files ONLY under $TMPDIR]\n\n`
-      : `[Workspace: ${ctx.worktree}]\n\n`;
+  const preamble = buildWorkerPreamble({
+    worktree: ctx.worktree,
+    permissionMode: ctx.permissionMode,
+  });
   const fullPrompt = `${preamble}${briefRaw}${reviewSuffix(ctx.role)}`;
 
   const args: string[] = [

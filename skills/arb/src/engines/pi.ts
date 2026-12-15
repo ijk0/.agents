@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import { spawn } from "node:child_process";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
-import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+import {
+  buildWorkerPreamble,
+  resolveExecutable,
+  type EngineRunContext,
+  type EngineRunResult,
+} from "./types.ts";
 
 function extractPiAssistantText(msg: Record<string, unknown>): string {
   const content = msg.content;
@@ -24,10 +29,10 @@ export async function runPiEngine(ctx: EngineRunContext): Promise<EngineRunResul
   const briefRaw = fs.readFileSync(ctx.briefPath, "utf8");
   fs.mkdirSync(ctx.piSessionsDir, { recursive: true, mode: 0o700 });
 
-  const preamble =
-    ctx.permissionMode === "read-only"
-      ? `[Workspace: ${ctx.worktree}] [Mode: STRICT READ-ONLY -- do not modify repository files; write temporary compiler/test files ONLY under $TMPDIR]\n\n`
-      : `[Workspace: ${ctx.worktree}]\n\n`;
+  const preamble = buildWorkerPreamble({
+    worktree: ctx.worktree,
+    permissionMode: ctx.permissionMode,
+  });
 
   const excludedTools =
     ctx.permissionMode === "read-only" ? "edit,write,ask_question" : "ask_question";

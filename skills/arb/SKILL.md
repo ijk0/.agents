@@ -116,7 +116,7 @@ present API estimates as actual charges. Keep JSON intact when requested.
   
   ### Launch, Waiting & Quota Discipline
   - Foreground `arb run` and `arb review` already wait. For a live detached job, use one managed `arb wait <id> --json`. Keep the task handle if the host returns asynchronously. Avoid short polling loops. On interruption check the original attempt before resuming observation.
-  - **Never pipe `arb` launches through `tail`, `head`, or `grep`**: pipes buffer stdout until EOF and hide liveness. Full progress streams live to `<brief>.result.md` (grep material only — never read whole into host context); the final worker conclusion is written atomically to `<brief>.reply.md`.
+  - **Never pipe `arb` launches through `tail`, `head`, or `grep`**: pipes buffer stdout until EOF and hide liveness. Compact execution traces (160-byte single-line command summaries with command ID, status, exit code, model/session records, and errors) stream live to `<brief>.result.md` — neither host nor workers may read `*.result.md` by default (exclude `-g '!*.result.md'` in directory searches; use targeted `rg` only when diagnosing execution failures). The full final worker conclusion is written atomically to `<brief>.reply.md`.
   - **Empty-reply guard (`exit 3`)**: if an engine exits 0 without a final reply (`EMPTY_REPLY`), treat the thread as unfinished and inspect or `--resume`.
   - **Recovery after interruption**: replay `--submit` or pass `--recover` on `arb run`, or wait by `attempt-id` (`arb wait <id>`).
   - **Antigravity 5h Quota Guard**: when `[ARB QUOTA GUARD]` warns (`<= 4%` remaining), save a concise checkpoint in the briefs directory and call `schedule` (`DurationSeconds=<given>`, `TimerCondition="never"`), or let the developer run `arb handoff` to switch to Codex/Claude immediately.
@@ -142,7 +142,7 @@ present API estimates as actual charges. Keep JSON intact when requested.
   
   ### Implementation Brief Skeleton (in order)
   
-  1. **Title + Worktree + Out-of-tree statement**: name the worktree/branch and state explicitly: *"This brief and every brief or manifest it references live outside the worktree at absolute paths under `<briefs-dir>/`; read them by absolute path."*
+  1. **Title + Worktree + Out-of-tree statement**: name the worktree/branch and state explicitly: *"This brief and every brief or manifest it references live outside the worktree at absolute paths under `<briefs-dir>/`; read referenced `*.md` and `*.reply.md` files by absolute path. Do not read `*.result.md` execution logs by default (exclude `-g '!*.result.md'` in directory searches); use targeted `rg` only when diagnosing execution failures."*
   2. **Read first**: exact spec sections, existing seams to reuse, test-fake precedents, prior briefs by absolute path.
   3. **Deliver**: exact files, type/function signatures, and test classes/cases required.
   4. **Contract Table (mandatory for lifecycle, concurrency, state machines, callbacks, locks, or safety arbitration)**:
@@ -156,7 +156,7 @@ present API estimates as actual charges. Keep JSON intact when requested.
   
   ### Read-Only Briefs (`explore`, `audit`, `design_review`)
   
-  Keep concise: title + location statement, concrete question, target paths/specs by absolute path, output contract (`file:line` evidence, severity-ranked for reviews, no full file/diff dumps), and *"Read-only: do not modify repository files; write any temporary probe artifacts ONLY under `$TMPDIR`."*
+  Keep concise: title + location statement, concrete question, target paths/specs by absolute path, output contract (`file:line` evidence, severity-ranked for reviews, no full file/diff dumps), and *"Read-only: do not modify repository files; write any temporary probe artifacts ONLY under `$TMPDIR`; do not read `*.result.md` logs by default (targeted `rg` only when diagnosing execution failures)."*
   
   ---
   

@@ -3,16 +3,21 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
 import { parseAgyModelAndEffort } from "../config.ts";
-import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+import {
+  buildWorkerPreamble,
+  resolveExecutable,
+  type EngineRunContext,
+  type EngineRunResult,
+} from "./types.ts";
 
 export async function runAgyEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
   const agyBin = resolveExecutable("ARB_AGY_BIN", "agy");
   const { slug } = parseAgyModelAndEffort(ctx.model, ctx.effort);
 
-  const preamble =
-    ctx.permissionMode === "read-only"
-      ? `[Workspace: ${ctx.worktree}] [Mode: STRICT READ-ONLY -- do not modify, create, or delete repository files; write temporary compiler/test probe files ONLY under $TMPDIR]\n\n`
-      : `[Workspace: ${ctx.worktree}]\n\n`;
+  const preamble = buildWorkerPreamble({
+    worktree: ctx.worktree,
+    permissionMode: ctx.permissionMode,
+  });
   const prompt = `${preamble}Read and carry out the full task brief at ${JSON.stringify(ctx.briefPath)}.${reviewSuffix(ctx.role)}`;
 
   const args: string[] = [

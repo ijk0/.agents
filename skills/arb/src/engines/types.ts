@@ -3,6 +3,24 @@ import os from "node:os";
 import path from "node:path";
 import type { PermissionMode } from "../config.ts";
 
+export const DEFAULT_COMMAND_SUMMARY_BYTES = 160;
+
+export const RESULT_LOG_WORKER_RULE =
+  "Result logs (`*.result.md`) are execution traces: do not read them by default (exclude `-g '!*.result.md'` when searching brief directories); use targeted `rg` on a specific `*.result.md` only when diagnosing execution failures.";
+
+export function buildWorkerPreamble(opts: {
+  worktree: string;
+  permissionMode: PermissionMode;
+  scratchDir?: string;
+}): string {
+  const scratchTarget = opts.scratchDir ? `$TMPDIR (${opts.scratchDir})` : "$TMPDIR";
+  const modeClause =
+    opts.permissionMode === "read-only"
+      ? ` [Mode: STRICT READ-ONLY -- do not modify repository files; write temporary probe files ONLY under ${scratchTarget}]`
+      : "";
+  return `[Workspace: ${opts.worktree}]${modeClause}\n[Artifact Rule: ${RESULT_LOG_WORKER_RULE}]\n\n`;
+}
+
 export interface EngineRunContext {
   attemptId: string;
   taskId: string;
@@ -18,6 +36,7 @@ export interface EngineRunContext {
   model: string;
   effort: string;
   permissionMode: PermissionMode;
+  commandSummaryBytes?: number;
   resumeSessionId?: string;
   forkSessionId?: string;
   onSpawn?: (pid: number) => void;

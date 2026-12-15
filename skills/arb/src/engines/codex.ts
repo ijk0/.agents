@@ -3,7 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { appendResultLine, reviewSuffix } from "../brief.ts";
-import { resolveExecutable, type EngineRunContext, type EngineRunResult } from "./types.ts";
+import {
+  DEFAULT_COMMAND_SUMMARY_BYTES,
+  buildWorkerPreamble,
+  resolveExecutable,
+  type EngineRunContext,
+  type EngineRunResult,
+} from "./types.ts";
 
 function hasUserModelCatalog(): boolean {
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
@@ -65,9 +71,304 @@ function extractTextFromContent(content: unknown): string {
   return parts.join("\n");
 }
 
+const SHELL_LAUNCHER_RE =
+  /^(?:\/usr\/bin\/env\s+)?(?:\/bin\/|\/usr\/bin\/)?(?:zsh|bash|sh)\s+-(?:l|c|lc|cl)\s+/;
+
+export function stripShellLauncher(rawCommand: string): string {
+  const trimmed = rawCommand.trim();
+  const match = SHELL_LAUNCHER_RE.exec(trimmed);
+  if (!match) return trimmed;
+
+  const rest = trimmed.slice(match[0].length);
+  if (rest.length >= 2 && rest.startsWith("'") && rest.endsWith("'")) {
+    const inner = rest.slice(1, -1);
+    if (!inner.replace(/'\\''|'"'"'/g, "").includes("'")) {
+      return inner.replace(/'\\''|'"'"'/g, "'");
+    }
+    return rest;
+  }
+
+  if (rest.length >= 2 && rest.startsWith('"') && rest.endsWith('"')) {
+    for (let i = 1; i < rest.length - 1; i += 1) {
+      if (rest[i] === "\\" && i + 1 < rest.length - 1) {
+        i += 1;
+        continue;
+      }
+      if (rest[i] === '"') return rest;
+    }
+    return rest.slice(1, -1).replace(/\\([\\"$`])/g, "$1");
+  }
+
+  return rest;
+}
+
+/**
+ * Truncate on whole Unicode codepoint boundaries so the returned string never
+ * exceeds `maxBytes` UTF-8 bytes or splits a multi-byte sequence.
+ */
+export function truncateUtf8Bytes(
+  input: string,
+  maxBytes: number,
+): { text: string; omittedBytes: number } {
+  const totalBytes = Buffer.byteLength(input, "utf8");
+  if (totalBytes <= maxBytes) return { text: input, omittedBytes: 0 };
+  if (maxBytes <= 0) return { text: "", omittedBytes: totalBytes };
+  if (maxBytes <= 3) return { text: ".".repeat(maxBytes), omittedBytes: totalBytes };
+
+  const budget = maxBytes - 3;
+  let usedBytes = 0;
+  let cutIndex = 0;
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (usedBytes + chBytes > budget) break;
+    usedBytes += chBytes;
+    cutIndex += ch.length;
+  }
+  return {
+    text: `${input.slice(0, cutIndex)}…`,
+    omittedBytes: totalBytes - usedBytes,
+  };
+}
+
+export function summarizeCodexCommand(
+  rawCommand: string,
+  maxBytes: number,
+): { summary: string; omittedBytes: number } {
+  const unwrapped = stripShellLauncher(rawCommand);
+  const singleLine = unwrapped.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+  const { text, omittedBytes } = truncateUtf8Bytes(singleLine, maxBytes);
+  return { summary: text, omittedBytes };
+}
+
+export interface CodexStreamState {
+  engineSessionId: string | null;
+  observedModel: string | null;
+  lastStreamReply: string;
+  turnCompleted: boolean;
+  sawJsonEvent: boolean;
+  turnFailure: string | null;
+}
+
+export function createCodexStreamTracker(opts: {
+  maxSummaryBytes: number;
+  initialSessionId?: string | null;
+  onSession?: (sessionId: string, observedModel: string | null) => void;
+}) {
+  let engineSessionId: string | null = opts.initialSessionId ?? null;
+  let observedModel: string | null = null;
+  let lastStreamReply = "";
+  let turnCompleted = false;
+  let sawJsonEvent = false;
+  let turnFailure: string | null = null;
+  let syntheticCmdSeq = 0;
+  const startedCommands = new Set<string>();
+  const pendingSyntheticIds = new Map<string, string[]>();
+
+  const resolveCommandId = (eventType: string, explicitId: string, rawCommand: string): string => {
+    if (explicitId) return explicitId;
+    if (eventType === "item.started") {
+      const generated = `cmd_${++syntheticCmdSeq}`;
+      const queue = pendingSyntheticIds.get(rawCommand);
+      if (queue) queue.push(generated);
+      else pendingSyntheticIds.set(rawCommand, [generated]);
+      return generated;
+    }
+    const queue = pendingSyntheticIds.get(rawCommand);
+    if (queue && queue.length > 0) {
+      const matched = queue.shift()!;
+      if (queue.length === 0) pendingSyntheticIds.delete(rawCommand);
+      return matched;
+    }
+    return `cmd_${++syntheticCmdSeq}`;
+  };
+
+  const formatFileChangeItem = (item: Record<string, unknown>): string => {
+    const idToken = typeof item.id === "string" && item.id.trim() ? ` id=${item.id.trim()}` : "";
+    const status =
+      typeof item.status === "string" && item.status.trim()
+        ? item.status.trim().replace(/\s+/g, "_")
+        : "completed";
+    const changes = Array.isArray(item.changes)
+      ? item.changes
+          .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+          .map((c) => {
+            const kind = typeof c.kind === "string" && c.kind ? c.kind : "edit";
+            const file = typeof c.path === "string" ? c.path : "?";
+            return `${kind}:${file}`;
+          })
+          .join(", ")
+      : "";
+    if (!changes) return `[codex:file_change]${idToken} status=${status}`;
+    const { text, omittedBytes } = truncateUtf8Bytes(changes, opts.maxSummaryBytes);
+    const tail = omittedBytes > 0 ? ` (+${omittedBytes}B)` : "";
+    return `[codex:file_change]${idToken} status=${status} files=${JSON.stringify(text)}${tail}`;
+  };
+
+  const consumeLine = (line: string): string[] => {
+    const trimmed = line.trim();
+    if (!trimmed) return [];
+    if (!trimmed.startsWith("{")) return [trimmed];
+
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      return [trimmed];
+    }
+
+    sawJsonEvent = true;
+    const type = typeof ev.type === "string" ? ev.type : "";
+    if (type === "turn.started") {
+      turnCompleted = false;
+      lastStreamReply = "";
+    } else if (type === "turn.failed") {
+      const failure = ev.error as { message?: unknown } | undefined;
+      turnFailure =
+        typeof failure?.message === "string" && failure.message
+          ? failure.message
+          : "Codex reported turn.failed";
+    } else if (type === "turn.completed") {
+      turnCompleted = true;
+    }
+
+    let sessionUpdated = false;
+    if (typeof ev.thread_id === "string" && ev.thread_id) {
+      engineSessionId = ev.thread_id;
+      sessionUpdated = true;
+    }
+    if (typeof ev.model === "string" && ev.model) {
+      observedModel = ev.model;
+      if (engineSessionId) sessionUpdated = true;
+    }
+
+    const payload =
+      ev.payload && typeof ev.payload === "object"
+        ? (ev.payload as Record<string, unknown>)
+        : null;
+    if (payload) {
+      if (typeof payload.id === "string" && payload.id && type === "session_meta") {
+        engineSessionId = payload.id;
+        sessionUpdated = true;
+      }
+      if (typeof payload.model === "string" && payload.model) {
+        observedModel = payload.model;
+        if (engineSessionId) sessionUpdated = true;
+      }
+      if (payload.type === "message" && payload.role === "assistant") {
+        const txt = extractTextFromContent(payload.content);
+        if (txt) lastStreamReply = txt;
+      }
+    }
+
+    if (sessionUpdated && engineSessionId) {
+      opts.onSession?.(engineSessionId, observedModel);
+    }
+
+    const item =
+      ev.item && typeof ev.item === "object" ? (ev.item as Record<string, unknown>) : null;
+    if (item) {
+      const itemType = typeof item.type === "string" ? item.type : "";
+      if (itemType === "agent_message") {
+        if (type === "item.completed" && typeof item.text === "string") {
+          lastStreamReply = item.text;
+          return [`[codex:agent_message] (${item.text.length} chars)`];
+        }
+        return [];
+      }
+
+      if (itemType === "command_execution") {
+        if (type === "item.updated") return [];
+        const rawCommand = typeof item.command === "string" ? item.command : "";
+        const explicitId = typeof item.id === "string" ? item.id.trim() : "";
+        const cmdId = resolveCommandId(type, explicitId, rawCommand);
+        const exitCode =
+          typeof item.exit_code === "number" && Number.isFinite(item.exit_code)
+            ? item.exit_code
+            : null;
+        const rawStatus = typeof item.status === "string" ? item.status.trim() : "";
+        const status = rawStatus
+          ? rawStatus.replace(/\s+/g, "_")
+          : type === "item.completed"
+            ? exitCode === 0
+              ? "completed"
+              : "failed"
+            : "in_progress";
+
+        const { summary, omittedBytes } = summarizeCodexCommand(rawCommand, opts.maxSummaryBytes);
+        const cmdField = `cmd=${JSON.stringify(summary)}${omittedBytes > 0 ? ` (+${omittedBytes}B)` : ""}`;
+
+        if (type !== "item.completed") {
+          startedCommands.add(cmdId);
+          return [`[codex:cmd] id=${cmdId} status=${status} ${cmdField}`];
+        }
+
+        const sawStart = startedCommands.delete(cmdId);
+        const exitToken = exitCode !== null ? String(exitCode) : "-";
+        const isCleanCompletion = sawStart && exitCode === 0 && status === "completed";
+        return [
+          isCleanCompletion
+            ? `[codex:cmd] id=${cmdId} status=${status} exit=${exitToken}`
+            : `[codex:cmd] id=${cmdId} status=${status} exit=${exitToken} ${cmdField}`,
+        ];
+      }
+
+      if (itemType === "file_change") {
+        return type === "item.completed" ? [formatFileChangeItem(item)] : [];
+      }
+
+      if (itemType === "mcp_tool_call") {
+        if (type !== "item.completed") return [];
+        const status =
+          typeof item.status === "string" && item.status.trim() ? item.status.trim() : "completed";
+        const tool =
+          typeof item.tool === "string" && item.tool
+            ? item.tool
+            : typeof item.name === "string" && item.name
+              ? item.name
+              : "unknown";
+        return [`[codex:mcp_tool] status=${status} tool=${tool}`];
+      }
+
+      if (itemType === "error") {
+        return [`[codex:item.error] ${trimmed}`];
+      }
+
+      if (type.startsWith("item.")) return [];
+    }
+
+    if (type === "error" || type === "turn.failed") {
+      return [`[codex:${type}] ${trimmed}`];
+    }
+    if (type === "thread.started" || type === "session_meta") {
+      return [
+        `[codex:${type}] session=${engineSessionId ?? "unknown"} model=${observedModel ?? "unknown"}`,
+      ];
+    }
+    if (type === "event_msg" || type === "response_item" || type === "turn_context" || !type) {
+      return [];
+    }
+    return [`[codex:${type}]`];
+  };
+
+  return {
+    consumeLine,
+    snapshot(): CodexStreamState {
+      return {
+        engineSessionId,
+        observedModel,
+        lastStreamReply,
+        turnCompleted,
+        sawJsonEvent,
+        turnFailure,
+      };
+    },
+  };
+}
+
 export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunResult> {
   const codexBin = resolveExecutable("ARB_CODEX_BIN", "codex");
   const isWrite = ctx.permissionMode === "workspace-write";
+  const summaryMaxBytes = ctx.commandSummaryBytes ?? DEFAULT_COMMAND_SUMMARY_BYTES;
   const scratchDir = isWrite
     ? undefined
     : fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `arb-ro-${ctx.attemptId}-`)));
@@ -80,9 +381,11 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
       ...(scratchDir ? { TMPDIR: scratchDir } : {}),
     };
 
-    const preamble = isWrite
-      ? `[Workspace: ${ctx.worktree}]\n\n`
-      : `[Workspace: ${ctx.worktree}] [Mode: READ-ONLY -- repository is read-only; write any temporary compiler/test probe files ONLY under $TMPDIR (${scratchDir})]\n\n`;
+    const preamble = buildWorkerPreamble({
+      worktree: ctx.worktree,
+      permissionMode: ctx.permissionMode,
+      scratchDir,
+    });
     const promptText = `${preamble}${fs.readFileSync(ctx.briefPath, "utf8")}${reviewSuffix(ctx.role)}`;
 
     const lastMsgFile = path.join(ctx.logsDir, `${ctx.attemptId}.codex-last.md`);
@@ -148,91 +451,26 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
       args = ["exec", "-C", ctx.worktree, ...sandboxFlags, ...commonFlags, "-"];
     }
 
-    appendResultLine(ctx.resultPath, `[arb:codex] spawn ${codexBin} ${args.join(" ")}`);
+    const lineageTag = ctx.resumeSessionId
+      ? `, resume=${ctx.resumeSessionId}`
+      : ctx.forkSessionId
+        ? `, fork=${ctx.forkSessionId}`
+        : "";
+    appendResultLine(
+      ctx.resultPath,
+      `[arb:codex] spawn ${codexBin} (model=${ctx.model}, effort=${ctx.effort}, mode=${ctx.permissionMode}${lineageTag})`,
+    );
 
-    let engineSessionId: string | null = ctx.resumeSessionId ?? null;
-    let observedModel: string | null = null;
-    let lastStreamReply = "";
-    let turnCompleted = false;
-    let sawJsonEvent = false;
-    let turnFailure: string | null = null;
+    const tracker = createCodexStreamTracker({
+      maxSummaryBytes: summaryMaxBytes,
+      initialSessionId: ctx.resumeSessionId ?? null,
+      onSession: ctx.onSession,
+    });
     const stderrChunks: string[] = [];
 
-    const handleJsonLine = (line: string) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      if (!trimmed.startsWith("{")) {
-        appendResultLine(ctx.resultPath, trimmed);
-        return;
-      }
-      try {
-        const ev = JSON.parse(trimmed) as Record<string, unknown>;
-        sawJsonEvent = true;
-        const type = String(ev.type || "");
-        if (type === "turn.started") {
-          turnCompleted = false;
-          lastStreamReply = "";
-        }
-        if (type === "turn.failed") {
-          const failure = ev.error as { message?: string } | undefined;
-          turnFailure = failure?.message || "Codex reported turn.failed";
-        }
-        if (type === "turn.completed") turnCompleted = true;
-
-        if (typeof ev.thread_id === "string" && ev.thread_id) {
-          engineSessionId = ev.thread_id;
-          ctx.onSession?.(engineSessionId, observedModel);
-        }
-        if (typeof ev.model === "string" && ev.model) {
-          observedModel = ev.model;
-          if (engineSessionId) ctx.onSession?.(engineSessionId, observedModel);
-        }
-
-        const payload =
-          ev.payload && typeof ev.payload === "object"
-            ? (ev.payload as Record<string, unknown>)
-            : null;
-        if (payload) {
-          if (typeof payload.id === "string" && type === "session_meta") {
-            engineSessionId = payload.id;
-            ctx.onSession?.(engineSessionId, observedModel);
-          }
-          if (typeof payload.model === "string" && payload.model) {
-            observedModel = payload.model;
-            if (engineSessionId) ctx.onSession?.(engineSessionId, observedModel);
-          }
-        }
-
-        const item =
-          ev.item && typeof ev.item === "object" ? (ev.item as Record<string, unknown>) : null;
-        if (item) {
-          const itemType = String(item.type || "");
-          if (type === "item.completed" && itemType === "agent_message" && typeof item.text === "string") {
-            lastStreamReply = item.text;
-            appendResultLine(ctx.resultPath, `[codex:agent_message] (${item.text.length} chars)`);
-            return;
-          }
-          if (itemType === "command_execution") {
-            appendResultLine(
-              ctx.resultPath,
-              `[codex:cmd] ${String(item.command || "")} -> exit=${String(item.exit_code ?? "running")}`,
-            );
-            return;
-          }
-        }
-
-        if (payload && payload.type === "message" && payload.role === "assistant") {
-          const txt = extractTextFromContent(payload.content);
-          if (txt) lastStreamReply = txt;
-        }
-
-        if (type === "error" || type === "turn.failed") {
-          appendResultLine(ctx.resultPath, `[codex:${type}] ${trimmed}`);
-        } else if (type) {
-          appendResultLine(ctx.resultPath, `[codex:${type}]`);
-        }
-      } catch {
-        appendResultLine(ctx.resultPath, trimmed);
+    const flushJsonLine = (line: string) => {
+      for (const outLine of tracker.consumeLine(line)) {
+        appendResultLine(ctx.resultPath, outLine);
       }
     };
 
@@ -256,7 +494,7 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
         stdoutBuf += chunk.toString("utf8");
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() ?? "";
-        for (const ln of lines) handleJsonLine(ln);
+        for (const ln of lines) flushJsonLine(ln);
       });
 
       child.stderr.on("data", (chunk: Buffer) => {
@@ -269,11 +507,12 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
 
       child.on("error", reject);
       child.on("close", (code) => {
-        if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
+        if (stdoutBuf.trim()) flushJsonLine(stdoutBuf);
         resolve(code ?? 1);
       });
     });
 
+    const state = tracker.snapshot();
     let replyText = "";
     if (fs.existsSync(lastMsgFile)) {
       replyText = fs.readFileSync(lastMsgFile, "utf8").trim();
@@ -283,23 +522,29 @@ export async function runCodexEngine(ctx: EngineRunContext): Promise<EngineRunRe
         // Ignore cleanup error.
       }
     }
-    if (!replyText && lastStreamReply) {
-      replyText = lastStreamReply.trim();
+    if (!replyText && state.lastStreamReply) {
+      replyText = state.lastStreamReply.trim();
     }
 
     const errorMessage =
-      turnFailure ||
+      state.turnFailure ||
       (exitCode !== 0
         ? stderrChunks.join("").trim().slice(-600) || `codex exited with code ${exitCode}`
-        : sawJsonEvent && !turnCompleted && !replyText
+        : state.sawJsonEvent && !state.turnCompleted && !replyText
           ? "Codex stream ended without turn.completed"
           : null);
+    const finalExit = exitCode || (errorMessage ? 1 : 0);
+
+    appendResultLine(
+      ctx.resultPath,
+      `[arb:codex] done exit=${finalExit} session=${state.engineSessionId ?? "none"} observed=${state.observedModel ?? "unknown"}`,
+    );
 
     return {
-      exitCode: exitCode || (errorMessage ? 1 : 0),
+      exitCode: finalExit,
       replyText,
-      engineSessionId,
-      observedModel,
+      engineSessionId: state.engineSessionId,
+      observedModel: state.observedModel,
       errorMessage,
     };
   } finally {

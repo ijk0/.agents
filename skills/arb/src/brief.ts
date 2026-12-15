@@ -210,7 +210,7 @@ export function buildReviewBrief(opts: {
     "Verify with evidence against REAL project seams (standalone compiler or targeted test runs writing temporary files ONLY under `$TMPDIR`), never against stubs and never via shared build daemons (such as Gradle) that contend with host gates. Re-run every reproduction named in the brief. Expected outputs regenerated from the implementation under review are not evidence of correctness.",
     verdictInstruction,
     "",
-    `This review brief and referenced briefs live OUTSIDE the repo at absolute paths under \`${briefsDir}/\`; read them by absolute path.`,
+    `This review brief and referenced \`*.md\` / \`*.reply.md\` artifacts live OUTSIDE the repo at absolute paths under \`${briefsDir}/\`; read those by absolute path. Do not read \`*.result.md\` execution logs by default (exclude \`-g '!*.result.md'\` when searching \`${briefsDir}/\`); use targeted \`rg\` on a specific \`*.result.md\` only when diagnosing execution failures.`,
   );
 
   if (reviewerProtocol) {
