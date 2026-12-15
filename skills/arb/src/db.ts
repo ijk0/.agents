@@ -15,6 +15,12 @@ import { overlappingTrees } from "./tree.ts";
 
 export type AttemptStatus = "running" | "completed" | "failed" | "cancelled";
 
+export interface AttemptHost {
+  worktree: string;
+  session: string;
+  source: "environment" | "agy-index";
+}
+
 export interface AttemptRecord {
   attempt_id: string;
   task_id: string;
@@ -167,6 +173,13 @@ export class ArbDatabase {
       CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts (project_slug, task_id);
       CREATE INDEX IF NOT EXISTS idx_attempts_worktree ON attempts (worktree, status);
       CREATE INDEX IF NOT EXISTS idx_attempts_brief ON attempts (brief_path);
+
+      CREATE TABLE IF NOT EXISTS attempt_hosts (
+        attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+        worktree TEXT NOT NULL,
+        session TEXT NOT NULL,
+        source TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS gates (
         gate_id TEXT PRIMARY KEY,
@@ -426,6 +439,7 @@ export class ArbDatabase {
 
   createAttempt(opts: {
     attemptId: string;
+    host?: AttemptHost;
     recover?: boolean;
     taskId: string;
     projectSlug: string;
@@ -559,6 +573,10 @@ export class ArbDatabase {
           opts.startTreeHash ?? null,
           now,
         );
+      if (opts.host) {
+        this.db.query("INSERT INTO attempt_hosts (attempt_id, worktree, session, source) VALUES (?, ?, ?, ?)")
+          .run(opts.attemptId, opts.host.worktree, opts.host.session, opts.host.source);
+      }
 
       return this.getAttempt(opts.attemptId)!;
     }).immediate();

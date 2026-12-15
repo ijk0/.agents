@@ -16,8 +16,51 @@ Harness-neutral skills, CLI control planes, and agent workflows shared across Co
 ```bash
 node sync.mjs
 node --test tests/sync.test.mjs skills/local-design/tests/seed.test.mjs skills/local-design/tests/browser.test.mjs
-bun test skills/arb/tests/arb.test.ts
+bun test skills/arb/tests
 ```
+
+## Arb token usage
+
+Use `/arb usage` in a host that supports slash skills (reload skills after an
+update), or `arb usage` in a terminal. The CLI reads local logs only.
+
+```bash
+arb usage                         # current worktree and its dispatches
+arb usage --task <id> -C <dir>    # attempts, roles and models
+arb usage --all --json            # across worktrees, including recorded hosts
+arb usage --host agy:<id>         # select one whole host session
+arb usage --host none             # workers only
+```
+
+Workers are grouped by target worktree and task. Each attempt counts only
+events within its execution interval, including failed and running attempts.
+Missing counts are shown as `-` or JSON `null`. The total adds input (including
+cache reads/writes) and output once. Keep the Codex, AGY, Claude or Pi
+session logs for history.
+
+`est. USD` applies a fixed [rate table](skills/arb/src/usage-cost.ts) to
+each logged model, falling back to the observed then requested worker model
+when absent. Rates are the 2026-12-14 standard text API prices from
+[OpenAI](https://developers.openai.com/api/docs/pricing/),
+[Gemini](https://ai.google.dev/gemini-api/docs/pricing) and
+[Anthropic](https://platform.claude.com/docs/en/about-claude/pricing).
+Cache reads and writes replace ordinary input charges for those tokens.
+Assume 30-minute OpenAI and 5-minute Claude writes unless Claude reports
+1-hour writes. Estimates exclude tool fees, subscription terms, discounts,
+service-tier and long-context adjustments. Historical logs use the same rates.
+
+JSON includes `costUsd` and `unpricedTokens` for each host, task and attempt
+and under `costs.workers`, `costs.host` and `costs.combined`. An asterisk marks
+excluded tokens with no applicable price. A missing estimate is `null`.
+
+New dispatches record the host from `ARB_HOST_SESSION=<engine>:<id>`, a
+native session environment variable, or the same workspace's AGY hook index
+updated within five minutes (best effort). A worktree report also includes
+the current host or the latest indexed AGY session for that workspace.
+`--task` and `--all` use recorded links only. For historical jobs or concurrent
+hosts, use `--host codex:<id>`, `agy:<id>`, `claude:<id>` or `pi:<id>` to
+override host selection. Each host is counted once per report, in full,
+even if it handled multiple tasks. Do not sum host totals across task reports.
 
 ## Optional Antigravity Swarm with arb
 

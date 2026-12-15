@@ -1,9 +1,21 @@
 ---
 name: arb
-description: "Orchestrates multi-engine coding, debugging and review with arb. Use for explicit arb requests, including Antigravity /swarm with Codex workers and a reviewer. Routes implementation and fixes to Sol, exploration and review to Astra, with host gates, tiered fixes and a two-round review cap."
+description: "Orchestrates multi-engine coding, debugging and review with arb. Use for explicit arb requests, including /arb usage for host and worker tokens and estimated USD costs, and Antigravity /swarm with Codex workers and a reviewer. Routes implementation and fixes to Sol, exploration and review to Astra, with host gates, tiered fixes and a two-round review cap."
 ---
 
 # Arbiter (`arb`) — Host Orchestrates, Workers Execute
+
+## Token report: /arb usage
+
+For `/arb usage` or `$arb usage`, run **only** `arb usage` and stop after the
+report. Pass through requested `--task <id>`, `-C <dir>`, `--all`, `--host
+<engine:id|none>` and `--json` as separate arguments. Do not dispatch, run
+gates or query quota. Report worker totals, measured/total attempts, missing
+data and host sessions separately. Host numbers cover **whole sessions**,
+including other work; never allocate them to individual tasks. Cache reads
+and writes are included in input. Include estimated USD for workers, host
+and the combined total. Flag unpriced tokens and missing sessions. Never
+present API estimates as actual charges. Keep JSON intact when requested.
 
 ## Operating Principles
 

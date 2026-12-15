@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import {
@@ -46,6 +47,9 @@ import {
 import { ArbDatabase, ArbGuardError, generateId, type AttemptRecord } from "./db.ts";
 import { runHostGate } from "./gate.ts";
 import { buildHandoffBundle } from "./handoff.ts";
+import { dispatchHost, usageReport } from "./usage.ts";
+import type { Tokens } from "./usage-log.ts";
+import type { Cost } from "./usage-cost.ts";
 import {
   fetchAgyQuotaLive,
   formatDurationCompact,
@@ -89,6 +93,7 @@ ${h("Usage:")}
   ${c("arb host")} [profile] [--print-cmd] [-- <extra-args...>]
 
   ${c("arb quota")} [--json]
+  ${c("arb usage")} [-C <dir> | --all] [--task <id>] [--host <engine:id|none>] [--json]
   ${c("arb handoff")} [codex-astra|codex-sol|claude-opus|...] [-C <dir>] [--no-launch] [--print-cmd] [--json]
 
   ${c("arb run")} [--role <role>] (--brief <file.md> | --submit <name.md> < brief.txt)
@@ -569,6 +574,7 @@ function launchAttempt(opts: {
   const startTreeHash = currentGitHead(realWorktree) || undefined;
   const attempt = opts.db.createAttempt({
     attemptId,
+    host: dispatchHost(opts.db.arbHome, resolveWorktree(), process.env, Date.now()),
     recover: opts.recover,
     taskId: opts.taskId,
     projectSlug,
@@ -1140,6 +1146,67 @@ async function cmdGate(
   }
 }
 
+async function cmdUsage(args: string[], flags: Record<string, string | boolean>): Promise<number> {
+  const allowed = ["C", "all", "task", "host", "json", "color", "no-color"];
+  if (args.length || Object.keys(flags).some(k => !allowed.includes(k)) || (flags.all && flags.C)
+      || flags.task === "" || flags.C === "") {
+    throw new Error("usage: arb usage [-C <dir> | --all] [--task <id>] [--host <engine:id|none>] [--json]");
+  }
+  const { arbHome } = getArbPaths();
+  const now = Date.now();
+  const cwd = resolveWorktree();
+  const report = await usageReport({
+    arbHome, home: os.homedir(), env: process.env, now,
+    worktree: flags.all ? null : typeof flags.C === "string" ? resolveWorktree(flags.C) : cwd,
+    taskId: typeof flags.task === "string" ? flags.task : null,
+    host: typeof flags.host === "string" ? flags.host : undefined,
+    current: dispatchHost(arbHome, cwd, process.env, now),
+  });
+  if (flags.json) {
+    await Bun.write(Bun.stdout, JSON.stringify(report, null, 2) + "\n");
+    return 0;
+  }
+
+  const { worktree, hosts, tasks, coverage, totals, costs } = report;
+  const columns = ["input", "cacheRead", "cacheWrite", "output", "total"] as const;
+  const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+  const row = (label: string, t: Tokens | null, cost: Cost) => {
+    const amount = cost.costUsd;
+    const display = amount === null ? "-" : amount > 0 && amount < 0.01 ? "<$0.01" : usd.format(amount);
+    const price = display + (cost.unpricedTokens ? "*" : "");
+    return columns.map(key => (t ? t[key].toLocaleString("en-US") : "-").padStart(14)).join("")
+      + price.padStart(14) + "  " + label;
+  };
+  const lines = [
+    style.boldCyan("arb usage") + "  " + (worktree ?? "all projects"),
+    style.bold([...columns, "est. USD"].map(k => k.padStart(14)).join("") + "  tokens (cache included in input)"),
+    row("Workers", totals.workers, costs.workers),
+    row("Host (whole sessions)", totals.host, costs.host),
+    style.bold(row("Shown total", totals.combined, costs.combined)),
+    "",
+  ];
+  for (const h of hosts) {
+    lines.push(row(`${h.session} [${h.source}]${h.issue ? " " + h.issue : ""}`, h.tokens, h));
+  }
+  const showProject = !worktree || new Set(tasks.map(t => t.projectSlug)).size > 1;
+  for (const task of tasks) {
+    const n = task.attempts.filter(a => a.tokens).length;
+    const label = (showProject ? task.projectSlug + "/" : "") + task.taskId;
+    lines.push(row(`${label} (${n}/${task.attempts.length})`, task.tokens, task));
+    if (report.taskId) {
+      for (const a of task.attempts) {
+        lines.push(row(`  ${a.attemptId} ${a.role} ${a.engine}:${a.model} ${a.status}${a.issue ? " [" + a.issue + "]" : ""}`, a.tokens, a));
+      }
+    }
+  }
+  lines.push("", `Measured ${coverage.measured}/${coverage.attempts} attempts; ${coverage.partial} partial, ${coverage.running} running, ${coverage.unlinked} without host link.`);
+  lines.push(`USD estimate at standard API prices (${report.pricing.asOf}); excludes missing usage.`);
+  if (costs.combined.unpricedTokens) lines.push(`* Excludes ${costs.combined.unpricedTokens.toLocaleString("en-US")} unpriced tokens.`);
+  if (!hosts.length && flags.host !== "none") lines.push("No host selected. Use --host <engine>:<session-id> for a known session.");
+  await Bun.write(Bun.stdout, lines.join("\n") + "\n");
+  return 0;
+}
+
 function cmdQuota(flags: Record<string, string | boolean>): number {
   const snap = fetchAgyQuotaLive();
   if (flags["refresh-quiet"]) {
@@ -1335,6 +1402,8 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
       }
       case "quota":
         return cmdQuota(flags);
+      case "usage":
+        return await cmdUsage([...rest, ...passthrough], flags);
       case "hook":
         return await cmdHook(rest, ctx);
       case "handoff":
