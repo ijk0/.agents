@@ -10,8 +10,18 @@ import {
   type ModelFamily,
   type PermissionMode,
 } from "./config.ts";
-import { DEFAULT_MAX_REVIEW_ROUNDS, isReviewRole, parseReviewVerdict } from "./brief.ts";
+import { DEFAULT_MAX_REVIEW_ROUNDS, deriveArtifactPaths, isReviewRole, parseReviewVerdict, publishBrief } from "./brief.ts";
+import { ArbGuardError } from "./guard.ts";
+import {
+  canonicalPath, claimTimeout, collectGeminiSubmission, geminiReplyPath, guardGeminiArtifacts,
+  listGeminiPublicationLanes, pinnedGeminiJob, publishAcceptedReply, publishGeminiDispatch, readAcceptedReply,
+  readGeminiChannel, recordAcceptedReply, recoverUncommittedPublication,
+  retireGeminiPacket, rollbackGeminiPublication, stageGeminiDispatch,
+  type GeminiAttempt, type GeminiDispatch,
+} from "./engines/gemini-app.ts";
 import { overlappingTrees } from "./tree.ts";
+
+export { ArbGuardError } from "./guard.ts";
 
 export type AttemptStatus = "running" | "completed" | "failed" | "cancelled";
 
@@ -51,6 +61,7 @@ export interface AttemptRecord {
   compacted_count: number | null;
   exit_code: number | null;
   error_message: string | null;
+  dispatch_identity?: string | null;
   started_at: string;
   finished_at: string | null;
 }
@@ -113,18 +124,6 @@ export function openReadonlyDatabase(dbPath: string): Database {
   }
 }
 
-export class ArbGuardError extends Error {
-  readonly code: string;
-  readonly exitCode: number;
-
-  constructor(code: string, message: string, exitCode = 1) {
-    super(`${code}: ${message}`);
-    this.name = "ArbGuardError";
-    this.code = code;
-    this.exitCode = exitCode;
-  }
-}
-
 export function isPidAlive(pid: number | null | undefined): boolean {
   if (!pid || pid <= 0) return false;
   try {
@@ -160,6 +159,61 @@ function killProcessOrGroup(pid: number | null | undefined, sig: NodeJS.Signals)
   } catch {
     // Already exited.
   }
+}
+
+function isActive(row: AttemptRecord): boolean {
+  return row.status === "running" || row.status === "unknown";
+}
+
+type AttemptKey = Pick<AttemptRecord, "project_slug" | "task_id" | "role" | "brief_path">;
+
+function comparableArtifactPath(filename: string): string {
+  try {
+    return canonicalPath(filename);
+  } catch {
+    return path.resolve(filename);
+  }
+}
+
+function findRecoverableAttempt(db: Database, key: AttemptKey): AttemptRecord | null {
+  const requested = comparableArtifactPath(key.brief_path);
+  const candidates = db.query(
+    "SELECT * FROM attempts WHERE project_slug = ? AND task_id = ? AND role = ? AND status IN ('running', 'completed') ORDER BY rowid DESC",
+  ).all(key.project_slug, key.task_id, key.role) as AttemptRecord[];
+  return candidates.find((row) =>
+    row.brief_path === key.brief_path || comparableArtifactPath(row.brief_path) === requested
+  ) ?? null;
+}
+
+export function assertArtifactPathsAvailable(
+  db: Database, resultPath: string, replyPath: string,
+  opts: { recover?: AttemptKey; geminiOnly?: boolean } = {},
+): void {
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'attempts'").get()) return;
+  const recovering = opts.recover ? findRecoverableAttempt(db, opts.recover)?.attempt_id : null;
+  const gemini = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gemini_lanes'").get();
+  // A committed review retains ownership of its artifacts through reply publication.
+  const running = db.query("SELECT * FROM attempts WHERE status = 'running'" +
+    (gemini ? " OR attempt_id IN (SELECT attempt_id FROM gemini_lanes)" : "")).all() as AttemptRecord[];
+  const requested = new Set([resultPath, replyPath].map(comparableArtifactPath));
+  for (const other of running) {
+    if (other.attempt_id === recovering || (opts.geminiOnly && other.engine !== "gemini-app")) continue;
+    const inUse = [other.result_path, other.reply_path].some((filename) => requested.has(comparableArtifactPath(filename)));
+    if (inUse) throw new ArbGuardError("ARTIFACT_PATH_IN_USE", "artifacts owned by " + other.attempt_id);
+  }
+}
+
+interface FinalizeOptions {
+  attemptId: string;
+  exitCode: number;
+  replyText: string;
+  observedModel?: string | null;
+  engineSessionId?: string | null;
+  endTreeHash?: string | null;
+  candidateHash?: string | null;
+  candidateSnapshot?: string | null;
+  compactedCount?: number | null;
+  errorMessage?: string | null;
 }
 
 export function generateId(prefix: string): string {
@@ -377,12 +431,41 @@ export class ArbDatabase {
           compacted_count INTEGER,
           exit_code INTEGER,
           error_message TEXT,
+          dispatch_identity TEXT,
           started_at TEXT NOT NULL,
           finished_at TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts (project_slug, task_id);
         CREATE INDEX IF NOT EXISTS idx_attempts_worktree ON attempts (worktree, status);
         CREATE INDEX IF NOT EXISTS idx_attempts_brief ON attempts (brief_path);
+
+        CREATE TABLE IF NOT EXISTS gemini_attempts (
+          attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+          lane TEXT NOT NULL,
+          box TEXT NOT NULL,
+          folder_path TEXT NOT NULL,
+          folder_inode TEXT NOT NULL,
+          job_name TEXT NOT NULL,
+          job_inode TEXT NOT NULL,
+          generation TEXT NOT NULL,
+          input_digest TEXT NOT NULL,
+          scope_json TEXT NOT NULL,
+          base_commit TEXT NOT NULL,
+          start_head TEXT NOT NULL,
+          start_branch TEXT NOT NULL,
+          start_candidate_hash TEXT NOT NULL,
+          claim_deadline_ms INTEGER NOT NULL,
+          private_dir TEXT NOT NULL,
+          accepted_reply_path TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS gemini_lanes (
+          lane TEXT PRIMARY KEY,
+          attempt_id TEXT NOT NULL REFERENCES gemini_attempts(attempt_id),
+          generation TEXT NOT NULL,
+          job_name TEXT NOT NULL,
+          acquired_at_ms INTEGER NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS attempt_hosts (
           attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
@@ -440,6 +523,7 @@ export class ArbDatabase {
         ["candidate_hash", "TEXT"],
         ["candidate_snapshot", "TEXT"],
         ["compacted_count", "INTEGER"],
+        ["dispatch_identity", "TEXT"],
       ];
       for (const [col, sqlType] of addAttemptColumns) {
         if (!cols.has(col)) {
@@ -447,6 +531,16 @@ export class ArbDatabase {
         }
       }
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_attempts_repo ON attempts (repo_root, task_id)");
+
+      // Earlier Gemini attempts can rebuild their reports from the private attestation.
+      const geminiReplies = this.db.query(
+        "SELECT attempt_id, brief_path, reply_path FROM attempts WHERE engine = 'gemini-app'",
+      ).all() as Pick<AttemptRecord, "attempt_id" | "brief_path" | "reply_path">[];
+      for (const row of geminiReplies) {
+        if (row.reply_path !== deriveArtifactPaths(row.brief_path).replyPath) continue;
+        this.db.query("UPDATE attempts SET reply_path = ? WHERE attempt_id = ?")
+          .run(geminiReplyPath(row.brief_path, row.attempt_id), row.attempt_id);
+      }
 
       const gateCols = new Set(
         (this.db.query("PRAGMA table_info(gates)").all() as { name: string }[]).map((c) => c.name),
@@ -504,7 +598,7 @@ export class ArbDatabase {
   getTaskBaseCommit(projectSlug: string, taskId: string): string | null {
     const row = this.db
       .query(
-        "SELECT start_tree_hash FROM attempts WHERE project_slug = ? AND task_id = ? AND start_tree_hash IS NOT NULL AND start_tree_hash != '' ORDER BY rowid ASC LIMIT 1",
+        "SELECT start_tree_hash FROM attempts WHERE project_slug = ? AND task_id = ? AND start_tree_hash IS NOT NULL AND start_tree_hash != '' AND role NOT IN ('cross_review', 'cross_review_alt') ORDER BY rowid ASC LIMIT 1",
       )
       .get(projectSlug, taskId) as { start_tree_hash: string } | null;
     return row?.start_tree_hash ?? null;
@@ -589,6 +683,124 @@ export class ArbDatabase {
     }
   }
 
+  getGeminiAttempt(attemptId: string): GeminiAttempt | null {
+    return this.db.query("SELECT * FROM gemini_attempts WHERE attempt_id = ?").get(attemptId) as GeminiAttempt | null;
+  }
+
+  private getGeminiLaneOwner(lane: string): string | undefined {
+    const row = this.db.query("SELECT attempt_id FROM gemini_lanes WHERE lane = ?").get(lane) as { attempt_id: string } | null;
+    return row?.attempt_id;
+  }
+
+  private ownsGeminiLane(metadata: GeminiAttempt): boolean {
+    return Boolean(this.db.query(
+      "SELECT 1 FROM gemini_lanes WHERE lane = ? AND attempt_id = ? AND generation = ? AND job_name = ?",
+    ).get(metadata.lane, metadata.attempt_id, metadata.generation, metadata.job_name));
+  }
+
+  ensureCommittedReplyPublished(attempt: AttemptRecord): string | null {
+    if (attempt.engine !== "gemini-app" || attempt.status !== "completed") return null;
+    return this.db.transaction(() => {
+      const metadata = this.getGeminiAttempt(attempt.attempt_id);
+      if (!metadata) throw new Error("Missing Gemini attempt metadata");
+      return publishAcceptedReply(metadata, attempt.reply_path, () => {
+        const artifacts = guardGeminiArtifacts(canonicalPath(this.arbHome), attempt.worktree, attempt.repo_root ?? attempt.worktree, {
+          briefPath: attempt.brief_path, replyPath: attempt.reply_path, resultPath: attempt.result_path,
+        });
+        if (artifacts.replyPath !== attempt.reply_path) {
+          throw new ArbGuardError("UNSAFE_ARTIFACT_LINK", attempt.reply_path);
+        }
+      });
+    }).immediate();
+  }
+
+  retireGeminiLane(attemptId: string): void {
+    this.db.transaction(() => {
+      const row = this.getAttempt(attemptId);
+      const metadata = this.getGeminiAttempt(attemptId);
+      if (!row || isActive(row) || !metadata || !this.ownsGeminiLane(metadata)) return;
+      if (row.pid !== process.pid && isPidAlive(row.pid)) return;
+      retireGeminiPacket(metadata);
+      this.db.query("DELETE FROM gemini_lanes WHERE lane = ? AND attempt_id = ? AND generation = ?")
+        .run(metadata.lane, attemptId, metadata.generation);
+    }).immediate();
+  }
+
+  private settleGeminiAttempt(attemptId: string, worker: boolean): AttemptRecord {
+    let transitioned = false;
+    const attempt = this.db.transaction(() => {
+      const row = this.getAttempt(attemptId);
+      if (!row) throw new ArbGuardError("UNKNOWN_ATTEMPT", attemptId);
+      if (!isActive(row)) return row;
+      if (worker ? row.pid !== process.pid : isPidAlive(row.pid)) return row;
+      const metadata = this.getGeminiAttempt(attemptId);
+      let result;
+      try {
+        if (!metadata || !this.ownsGeminiLane(metadata)) throw new Error("Missing owned Gemini packet");
+        const accepted = readAcceptedReply(metadata);
+        if (accepted !== null) {
+          result = { exitCode: 0, replyText: accepted };
+        } else {
+          result = collectGeminiSubmission(metadata, row.worktree);
+          if (!result) {
+            if (worker) return row;
+            result = { exitCode: 1, replyText: "", errorMessage: "GEMINI_WORKER_LOST: worker exited before submission" };
+          }
+          if (result.exitCode === 0) {
+            const acceptedAtMs = Date.now();
+            if (acceptedAtMs > metadata.claim_deadline_ms) result = claimTimeout();
+            else recordAcceptedReply(metadata, result.replyText, acceptedAtMs);
+          }
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        result = { exitCode: 1, replyText: "", errorMessage: "GEMINI_RECEIPT_INVALID: " + message };
+      }
+      transitioned = true;
+      return this.finalizeActiveAttempt(row, { attemptId, ...result, endTreeHash: result.exitCode === 0 ? metadata?.start_head : undefined });
+    }).immediate();
+
+    if (!isActive(attempt) && (transitioned || !isPidAlive(attempt.pid))) {
+      this.ensureCommittedReplyPublished(attempt);
+      if (!worker) this.retireGeminiLane(attemptId);
+    }
+    return attempt;
+  }
+
+  async waitForGeminiSubmission(attemptId: string): Promise<AttemptRecord> {
+    while (true) {
+      const row = this.settleGeminiAttempt(attemptId, true);
+      if (!isActive(row) || row.pid !== process.pid) return row;
+      await Bun.sleep(100);
+    }
+  }
+
+  private recoverGeminiPublication(arbHome: string, channel: ReturnType<typeof readGeminiChannel>): void {
+    recoverUncommittedPublication(arbHome, channel, (id, pid) => this.getAttempt(id) !== null || isPidAlive(pid));
+  }
+
+  private sweepGeminiPublications(): void {
+    let arbHome: string;
+    let lanes: string[];
+    try {
+      arbHome = canonicalPath(this.arbHome);
+      lanes = listGeminiPublicationLanes(arbHome);
+    } catch {
+      return;
+    }
+    for (const lane of lanes) {
+      if (this.getGeminiLaneOwner(lane)) continue;
+      try {
+        this.db.transaction(() => {
+          if (this.getGeminiLaneOwner(lane)) return;
+          this.recoverGeminiPublication(arbHome, readGeminiChannel(arbHome, lane));
+        }).immediate();
+      } catch {
+        // Leave an inaccessible or inconsistent journal for the next pass.
+      }
+    }
+  }
+
   refreshStaleRunningStates(worktree?: string): {
     recovered: string[];
     failed: string[];
@@ -606,6 +818,20 @@ export class ArbDatabase {
 
     for (const row of active) {
       if (worktree && !overlappingTrees(row.worktree, worktree)) continue;
+      if (row.engine === "gemini-app") {
+        let settled: AttemptRecord;
+        try {
+          settled = this.settleGeminiAttempt(row.attempt_id, false);
+        } catch (error) {
+          const current = this.getAttempt(row.attempt_id);
+          if (!current || isActive(current)) throw error;
+          settled = current;
+        }
+        if (isActive(settled)) stillRunning.push(row.attempt_id);
+        else if (settled.status === "completed") recovered.push(row.attempt_id);
+        else if (settled.status === "failed") failed.push(row.attempt_id);
+        continue;
+      }
 
       const ageMs = nowMs - Date.parse(row.started_at);
       if (!row.pid && !row.engine_pid && ageMs < 3000) {
@@ -628,19 +854,34 @@ export class ArbDatabase {
         const verdict = isReviewRole(row.role) ? parseReviewVerdict(replyText) : null;
         this.db
           .query(
-            "UPDATE attempts SET status = 'completed', verdict = ?, exit_code = 0, error_message = NULL, finished_at = ? WHERE attempt_id = ?",
+            "UPDATE attempts SET status = 'completed', verdict = ?, exit_code = 0, error_message = NULL, finished_at = ? WHERE attempt_id = ? AND status IN ('running', 'unknown')",
           )
           .run(verdict, nowIso, row.attempt_id);
         recovered.push(row.attempt_id);
       } else {
         this.db
           .query(
-            "UPDATE attempts SET status = 'failed', exit_code = COALESCE(exit_code, 1), error_message = COALESCE(error_message, 'worker exited without producing a final reply'), finished_at = ? WHERE attempt_id = ?",
+            "UPDATE attempts SET status = 'failed', exit_code = COALESCE(exit_code, 1), error_message = COALESCE(error_message, 'worker exited without producing a final reply'), finished_at = ? WHERE attempt_id = ? AND status IN ('running', 'unknown')",
           )
           .run(nowIso, row.attempt_id);
         failed.push(row.attempt_id);
       }
     }
+
+    const terminalGemini = this.db.query(
+      "SELECT a.* FROM gemini_lanes l JOIN attempts a ON a.attempt_id = l.attempt_id WHERE a.status IN ('completed', 'failed', 'cancelled')",
+    ).all() as AttemptRecord[];
+    for (const row of terminalGemini) {
+      if ((!worktree || overlappingTrees(row.worktree, worktree)) && !isPidAlive(row.pid)) {
+        try {
+          this.ensureCommittedReplyPublished(row);
+          this.retireGeminiLane(row.attempt_id);
+        } catch {
+          // Keep the lane and retry publication without blocking other attempts.
+        }
+      }
+    }
+    this.sweepGeminiPublications();
 
     return { recovered, failed, stillRunning };
   }
@@ -680,19 +921,52 @@ export class ArbDatabase {
     candidateHash?: string | null;
     candidateSnapshot?: string | null;
     maxReviewRounds?: number;
+    dispatchIdentity?: string;
+    gemini?: GeminiDispatch;
+    submitContents?: Buffer;
   }): AttemptRecord {
+    if ((opts.engine === "gemini-app") !== Boolean(opts.gemini) ||
+      (opts.gemini && (opts.role !== "cross_review" || opts.permissionMode !== "read-only" ||
+        opts.gemini.manifest.attemptId !== opts.attemptId))) {
+      throw new ArbGuardError("INVALID_GEMINI_DISPATCH", "expected a prepared read-only cross_review");
+    }
     this.refreshStaleRunningStates(opts.worktree);
-
-    return this.db.transaction(() => {
+    if (opts.gemini) {
+      const owner = this.getGeminiLaneOwner(opts.gemini.channel.lane);
+      if (owner) this.settleGeminiAttempt(owner, false);
+    }
+    const dispatchIdentity = opts.gemini?.dispatchIdentity ?? opts.dispatchIdentity ?? null;
+    const replyPath = opts.gemini ? geminiReplyPath(opts.briefPath, opts.attemptId) : opts.replyPath;
+    let published: GeminiAttempt | undefined;
+    const transaction = this.db.transaction(() => {
       if (opts.recover) {
-        const existing = this.db
-          .query(
-            "SELECT * FROM attempts WHERE project_slug = ? AND task_id = ? AND role = ? AND brief_path = ? AND status IN ('running', 'completed') ORDER BY rowid DESC LIMIT 1",
-          )
-          .get(opts.projectSlug, opts.taskId, opts.role, opts.briefPath) as AttemptRecord | null;
+        const existing = findRecoverableAttempt(this.db, {
+          project_slug: opts.projectSlug, task_id: opts.taskId, role: opts.role, brief_path: opts.briefPath,
+        });
         if (existing) {
+          if ((existing.engine !== opts.engine || opts.engine === "gemini-app") &&
+            (dispatchIdentity === null || existing.dispatch_identity !== dispatchIdentity || existing.engine !== opts.engine)) {
+            throw new ArbGuardError("DISPATCH_IDENTITY_MISMATCH", "use a fresh brief for a different dispatch");
+          }
           return existing;
         }
+      }
+
+      if (opts.gemini) {
+        const { channel } = opts.gemini;
+        const owner = this.getGeminiLaneOwner(channel.lane);
+        if (owner) throw new ArbGuardError("LANE_BUSY", channel.lane + " is owned by " + owner);
+        guardGeminiArtifacts(this.arbHome, opts.worktree, opts.repoRoot ?? opts.worktree, {
+          briefPath: opts.briefPath, replyPath, resultPath: opts.resultPath,
+        }, channel.folder);
+        assertArtifactPathsAvailable(this.db, opts.resultPath, replyPath);
+        this.recoverGeminiPublication(this.arbHome, channel);
+        stageGeminiDispatch(opts.gemini);
+        if (opts.submitContents) publishBrief(path.dirname(opts.briefPath), path.basename(opts.briefPath), opts.submitContents);
+        published = publishGeminiDispatch(opts.gemini, opts.worktree);
+        pinnedGeminiJob(published);
+      } else {
+        assertArtifactPathsAvailable(this.db, opts.resultPath, replyPath, { geminiOnly: true });
       }
 
       if (opts.role === "cold_review") {
@@ -767,7 +1041,7 @@ export class ArbDatabase {
       }
 
       const now = new Date().toISOString();
-      const family = classifyModelFamily(opts.requestedModel);
+      const family = classifyModelFamily(opts.requestedModel, opts.engine);
       this.db
         .query(
           `INSERT INTO attempts (
@@ -776,8 +1050,8 @@ export class ArbDatabase {
             permission_mode, resume_from, fork_from, engine_session_id,
             brief_path, result_path, reply_path, pid, engine_pid,
             status, verdict, start_tree_hash, candidate_hash, candidate_snapshot,
-            exit_code, error_message, started_at, finished_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, 'running', NULL, ?, ?, ?, NULL, NULL, ?, NULL)`,
+            exit_code, error_message, started_at, finished_at, dispatch_identity
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, 'running', NULL, ?, ?, ?, NULL, NULL, ?, NULL, ?)`,
         )
         .run(
           opts.attemptId,
@@ -795,19 +1069,47 @@ export class ArbDatabase {
           opts.forkFrom ?? null,
           opts.briefPath,
           opts.resultPath,
-          opts.replyPath,
+          replyPath,
+          published ? process.pid : null,
           opts.startTreeHash ?? null,
           opts.candidateHash ?? null,
           opts.candidateSnapshot ?? null,
           now,
+          dispatchIdentity,
         );
       if (opts.host) {
         this.db.query("INSERT INTO attempt_hosts (attempt_id, worktree, session, source) VALUES (?, ?, ?, ?)")
           .run(opts.attemptId, opts.host.worktree, opts.host.session, opts.host.source);
       }
+      if (published) {
+        const { attempt_id, lane, box, folder_path, folder_inode, job_name, job_inode, generation, input_digest, scope_json,
+          base_commit, start_head, start_branch, start_candidate_hash, claim_deadline_ms, private_dir, accepted_reply_path,
+          created_at_ms } = published;
+        this.db.query(
+          "INSERT INTO gemini_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run(attempt_id, lane, box, folder_path, folder_inode, job_name, job_inode, generation, input_digest, scope_json,
+          base_commit, start_head, start_branch, start_candidate_hash, claim_deadline_ms, private_dir, accepted_reply_path,
+          created_at_ms);
+        this.db.query(
+          "INSERT INTO gemini_lanes (lane, attempt_id, generation, job_name, acquired_at_ms) VALUES (?, ?, ?, ?, ?)",
+        ).run(lane, attempt_id, generation, job_name, created_at_ms);
+      }
 
       return this.getAttempt(opts.attemptId)!;
-    }).immediate();
+    });
+    try {
+      return transaction.immediate();
+    } catch (err) {
+      const failedPublication = published;
+      if (failedPublication) {
+        this.db.transaction(() => {
+          if (!this.getAttempt(opts.attemptId) && !this.getGeminiLaneOwner(failedPublication.lane)) {
+            rollbackGeminiPublication(failedPublication);
+          }
+        }).immediate();
+      }
+      throw err;
+    }
   }
 
   bindAttemptPid(attemptId: string, pid: number): boolean {
@@ -836,124 +1138,115 @@ export class ArbDatabase {
       .run(sessionId || null, observedModel ?? null, attemptId);
   }
 
-  finalizeAttempt(opts: {
-    attemptId: string;
-    exitCode: number;
-    replyText: string;
-    observedModel?: string | null;
-    engineSessionId?: string | null;
-    endTreeHash?: string | null;
-    candidateHash?: string | null;
-    candidateSnapshot?: string | null;
-    compactedCount?: number | null;
-    errorMessage?: string | null;
-  }): AttemptRecord {
-    return this.db.transaction(() => {
+  finalizeAttempt(opts: FinalizeOptions): AttemptRecord {
+    let transitioned = false;
+    const result = this.db.transaction(() => {
       const row = this.getAttempt(opts.attemptId);
-      if (!row) {
-        throw new Error(`attempt not found: ${opts.attemptId}`);
+      if (!row) throw new Error("attempt not found: " + opts.attemptId);
+      if (!isActive(row)) return row;
+      if (row.engine === "gemini-app" && opts.exitCode === 0) {
+        const metadata = this.getGeminiAttempt(row.attempt_id);
+        const accepted = metadata && readAcceptedReply(metadata);
+        if (accepted === null || accepted !== opts.replyText) throw new Error("Missing verified Gemini reply");
       }
-      this.db.query("DELETE FROM worktree_locks WHERE owner_id = ?").run(opts.attemptId);
-
-      if (row.status === "cancelled") {
-        return row;
-      }
-
-      const trimmedReply = (opts.replyText || "").trim();
-      const now = new Date().toISOString();
-      let status: AttemptStatus;
-      let exitCode = opts.exitCode;
-      let errorMessage = opts.errorMessage ?? null;
-      let verdict: string | null = null;
-
-      if (exitCode !== 0) {
-        status = "failed";
-        exitCode = exitCode || 1;
-        errorMessage ||= `engine exited with code ${exitCode}`;
-      } else if (!trimmedReply) {
-        status = "failed";
-        exitCode = 3;
-        errorMessage ||=
-          "EMPTY_REPLY: suspected false completion (engine exited 0 without a final reply)";
-      } else {
-        status = "completed";
-        exitCode = 0;
-        errorMessage = null;
-        fs.mkdirSync(path.dirname(row.reply_path), { recursive: true });
-        const tmpReply = `${row.reply_path}.${process.pid}.tmp`;
-        fs.writeFileSync(tmpReply, `${trimmedReply}\n`, "utf8");
-        fs.renameSync(tmpReply, row.reply_path);
-        if (isReviewRole(row.role)) {
-          verdict = parseReviewVerdict(trimmedReply);
-        }
-      }
-
-      this.db
-        .query(
-          `UPDATE attempts
-           SET status = ?,
-               verdict = ?,
-               exit_code = ?,
-               error_message = ?,
-               observed_model = COALESCE(?, observed_model),
-               engine_session_id = COALESCE(?, engine_session_id),
-               end_tree_hash = COALESCE(?, end_tree_hash),
-               candidate_hash = COALESCE(?, candidate_hash),
-               candidate_snapshot = COALESCE(?, candidate_snapshot),
-               compacted_count = COALESCE(?, compacted_count),
-               finished_at = ?
-           WHERE attempt_id = ?`,
-        )
-        .run(
-          status,
-          verdict,
-          exitCode,
-          errorMessage,
-          opts.observedModel ?? null,
-          opts.engineSessionId ?? null,
-          opts.endTreeHash ?? null,
-          opts.candidateHash ?? null,
-          opts.candidateSnapshot ?? null,
-          opts.compactedCount ?? null,
-          now,
-          opts.attemptId,
-        );
-
-      return this.getAttempt(opts.attemptId)!;
+      const finalized = this.finalizeActiveAttempt(row, opts);
+      transitioned = !isActive(finalized);
+      return finalized;
     }).immediate();
+    if (transitioned) this.ensureCommittedReplyPublished(result);
+    return result;
+  }
+
+  private finalizeActiveAttempt(row: AttemptRecord, opts: FinalizeOptions): AttemptRecord {
+    const trimmedReply = opts.replyText.trim();
+    let status: AttemptStatus;
+    let exitCode = opts.exitCode;
+    let errorMessage = opts.errorMessage ?? null;
+    let verdict: string | null = null;
+
+    if (exitCode !== 0) {
+      status = "failed";
+      errorMessage ||= "engine exited with code " + exitCode;
+    } else if (!trimmedReply) {
+      status = "failed";
+      exitCode = 3;
+      errorMessage ||= "EMPTY_REPLY: suspected false completion (engine exited 0 without a final reply)";
+    } else {
+      status = "completed";
+      errorMessage = null;
+      if (isReviewRole(row.role)) verdict = parseReviewVerdict(trimmedReply);
+      if (row.engine !== "gemini-app") {
+        fs.mkdirSync(path.dirname(row.reply_path), { recursive: true });
+        const temporary = row.reply_path + "." + process.pid + ".tmp";
+        fs.writeFileSync(temporary, trimmedReply + "\n", "utf8");
+        fs.renameSync(temporary, row.reply_path);
+      }
+    }
+
+    const updated = this.db.query(
+      `UPDATE attempts SET status = ?, verdict = ?, exit_code = ?, error_message = ?,
+          observed_model = COALESCE(?, observed_model), engine_session_id = COALESCE(?, engine_session_id),
+          end_tree_hash = COALESCE(?, end_tree_hash), candidate_hash = COALESCE(?, candidate_hash),
+          candidate_snapshot = COALESCE(?, candidate_snapshot), compacted_count = COALESCE(?, compacted_count),
+          finished_at = ?
+        WHERE attempt_id = ? AND status IN ('running', 'unknown')`,
+    ).run(
+      status, verdict, exitCode, errorMessage, opts.observedModel ?? null, opts.engineSessionId ?? null,
+      opts.endTreeHash ?? null, opts.candidateHash ?? null, opts.candidateSnapshot ?? null, opts.compactedCount ?? null,
+      new Date().toISOString(), opts.attemptId,
+    );
+    if (updated.changes === 1) this.db.query("DELETE FROM worktree_locks WHERE owner_id = ?").run(opts.attemptId);
+    return this.getAttempt(opts.attemptId)!;
   }
 
   async cancel(attemptId: string): Promise<AttemptRecord> {
-    const row = this.getAttempt(attemptId);
-    if (!row) {
-      throw new ArbGuardError("UNKNOWN_ATTEMPT", `attempt not found: ${attemptId}`);
-    }
-    if (row.status === "completed" || row.status === "failed" || row.status === "cancelled") {
-      this.db.query("DELETE FROM worktree_locks WHERE owner_id = ?").run(attemptId);
+    const claim = this.db.transaction(() => {
+      const row = this.getAttempt(attemptId);
+      if (!row) throw new ArbGuardError("UNKNOWN_ATTEMPT", "attempt not found: " + attemptId);
+      if (!isActive(row)) return { row, won: false };
+      const changed = this.db.query(
+        "UPDATE attempts SET status = 'cancelled', exit_code = 130, error_message = 'cancelled by operator', finished_at = ? WHERE attempt_id = ? AND status IN ('running', 'unknown')",
+      ).run(new Date().toISOString(), attemptId);
+      if (changed.changes === 1) this.db.query("DELETE FROM worktree_locks WHERE owner_id = ?").run(attemptId);
+      return { row, won: changed.changes === 1 };
+    }).immediate();
+
+    const { row } = claim;
+    if (!claim.won) {
+      if (row.engine === "gemini-app") {
+        this.ensureCommittedReplyPublished(row);
+        this.retireGeminiLane(attemptId);
+      } else {
+        this.db.query("DELETE FROM worktree_locks WHERE owner_id = ?").run(attemptId);
+      }
       return row;
     }
 
-    this.db.transaction(() => {
-      this.db
-        .query(
-          "UPDATE attempts SET status = 'cancelled', exit_code = 130, error_message = 'cancelled by operator', finished_at = ? WHERE attempt_id = ?",
-        )
-        .run(new Date().toISOString(), attemptId);
-      this.db.query("DELETE FROM worktree_locks WHERE owner_id = ?").run(attemptId);
-    }).immediate();
-
-    killProcessOrGroup(row.engine_pid, "SIGTERM");
-    killProcessOrGroup(row.pid, "SIGTERM");
-
+    const alive = () => isPidAlive(row.pid) || (row.engine !== "gemini-app" && isPidAlive(row.engine_pid));
+    const signal = (sig: NodeJS.Signals) => {
+      if (row.engine === "gemini-app") {
+        if (row.pid && row.pid > 1 && row.pid !== process.pid) {
+          try {
+            process.kill(row.pid, sig);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+          }
+        }
+        return;
+      }
+      killProcessOrGroup(row.engine_pid, sig);
+      killProcessOrGroup(row.pid, sig);
+    };
+    signal("SIGTERM");
     const deadline = Date.now() + 1500;
-    while (Date.now() < deadline && (isPidAlive(row.engine_pid) || isPidAlive(row.pid))) {
-      await Bun.sleep(50);
-    }
-    if (isPidAlive(row.engine_pid) || isPidAlive(row.pid)) {
-      killProcessOrGroup(row.engine_pid, "SIGKILL");
-      killProcessOrGroup(row.pid, "SIGKILL");
-    }
+    while (Date.now() < deadline && alive()) await Bun.sleep(50);
+    if (alive()) signal("SIGKILL");
 
+    if (row.engine === "gemini-app") {
+      const killedBy = Date.now() + 1500;
+      while (Date.now() < killedBy && alive()) await Bun.sleep(50);
+      this.retireGeminiLane(attemptId);
+    }
     return this.getAttempt(attemptId)!;
   }
 

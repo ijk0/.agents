@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export type EngineName = "codex" | "claude" | "agy" | "pi";
+export type EngineName = "codex" | "claude" | "agy" | "pi" | "gemini-app";
 export type HostCliName = "agy" | "codex" | "claude" | "pi";
 export type PermissionMode = "read-only" | "workspace-write";
 export type ModelFamily = "claude" | "gpt" | "gemini" | "deepseek" | "other";
@@ -148,7 +148,8 @@ export function ensureArbDirs(arbHome = getArbHome()) {
   return p;
 }
 
-export function classifyModelFamily(model: string): ModelFamily {
+export function classifyModelFamily(model: string, engine?: EngineName): ModelFamily {
+  if (engine === "gemini-app") return "gemini";
   const lower = model.toLowerCase().trim();
   const bare = lower.includes("/") ? lower.split("/").slice(1).join("/") : lower;
   if (
@@ -218,7 +219,7 @@ export function parseAgyModelAndEffort(
 }
 
 export function validateRoleRoute(roleName: string, route: RoleRoute): RoleRoute {
-  if (!["codex", "claude", "agy", "pi"].includes(route.engine)) {
+  if (!["codex", "claude", "agy", "pi", "gemini-app"].includes(route.engine)) {
     throw new ConfigValidationError(`role "${roleName}": unsupported engine "${route.engine}"`);
   }
   if (!["read-only", "workspace-write"].includes(route.sandbox)) {
@@ -226,6 +227,16 @@ export function validateRoleRoute(roleName: string, route: RoleRoute): RoleRoute
   }
   if (READONLY_ROLES.has(roleName) && route.sandbox !== "read-only") {
     throw new ConfigValidationError(`role "${roleName}" must keep sandbox = "read-only"`);
+  }
+
+  if (route.engine === "gemini-app") {
+    if (roleName !== "cross_review" || route.sandbox !== "read-only") {
+      throw new ConfigValidationError("gemini-app requires role cross_review and sandbox read-only");
+    }
+    if (route.model !== "app-selected" || route.effort !== "app-default") {
+      throw new ConfigValidationError("gemini-app requires model app-selected and effort app-default");
+    }
+    return route;
   }
 
   if (route.engine === "agy") {
@@ -369,11 +380,11 @@ export function serializeConfigToml(cfg: ArbConfig): string {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function loadConfig(arbHome = getArbHome()): ArbConfig {
-  const { configPath } = ensureArbDirs(arbHome);
+export function loadConfig(arbHome = getArbHome(), opts?: { readOnly: boolean }): ArbConfig {
+  const { configPath } = opts?.readOnly ? getArbPaths(arbHome) : ensureArbDirs(arbHome);
   const base = defaultConfig();
   if (!fs.existsSync(configPath)) {
-    fs.writeFileSync(configPath, serializeConfigToml(base), "utf8");
+    if (!opts?.readOnly) fs.writeFileSync(configPath, serializeConfigToml(base), "utf8");
     return base;
   }
 
@@ -436,7 +447,7 @@ export function parseRouteShorthand(
       ? ROLE_CODEX_ROUTES[roleName as KnownRole]
       : undefined;
   const presetTarget = codexPresetKey ? ROUTE_PRESETS[codexPresetKey] : ROUTE_PRESETS[trimmedSpec];
-  const expanded = presetTarget ?? trimmedSpec;
+  const expanded = presetTarget ?? (trimmedSpec === "gemini-app" ? "gemini-app:app-selected" : trimmedSpec);
 
   const colonIdx = expanded.indexOf(":");
   if (colonIdx <= 0) {
@@ -449,6 +460,15 @@ export function parseRouteShorthand(
   const atIdx = rest.lastIndexOf("@");
   const modelPart = atIdx > 0 ? rest.slice(0, atIdx).trim() : rest;
   const effortPart = atIdx > 0 ? rest.slice(atIdx + 1).trim() : undefined;
+
+  if (engine === "gemini-app") {
+    return validateRoleRoute(roleName ?? "", {
+      engine,
+      model: modelPart,
+      effort: effortPart ?? "app-default",
+      sandbox: existingSandbox,
+    });
+  }
 
   if (engine === "agy") {
     const resolved = parseAgyModelAndEffort(modelPart, effortPart);

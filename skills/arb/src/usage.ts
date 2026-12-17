@@ -337,7 +337,8 @@ export async function usageReport(
   };
 
   const attempts = rows.flatMap((row) => {
-    const session = row.engine_session_id && row.engine + ":" + row.engine_session_id;
+    const appEngine = row.engine === "gemini-app";
+    const session = appEngine ? null : row.engine_session_id && row.engine + ":" + row.engine_session_id;
     const normalizedHost = normalizeDispatchedHost(row.hostSession);
     const result = {
       attemptId: row.attempt_id,
@@ -345,13 +346,14 @@ export async function usageReport(
       projectSlug: row.project_slug,
       engine: row.engine,
       model: row.requested_model,
-      observedModel: row.observed_model,
+      observedModel: appEngine ? null : row.observed_model,
       role: row.role,
       status: row.status,
       hostSession: normalizedHost,
       inferredRepo: row.inferredRepo,
       ...measurement(session),
     };
+    if (appEngine) result.issue = "unmetered app engine";
     if (session) {
       const group = windows.get(session) ?? [];
       const start = Date.parse(row.started_at);

@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { syncRepository } from '../sync.mjs';
 
 function makeTempDir(t) {
@@ -120,4 +122,46 @@ test('skips uninstalled CLI home directories and updates moved repo-managed syml
   assert.equal(fs.existsSync(path.join(home, '.gemini')), false);
   assert.equal(fs.existsSync(path.join(home, '.claude')), false);
   assert.equal(fs.existsSync(path.join(home, '.pi')), false);
+  verifyGeminiWorkerHandshake(t);
 });
+
+function verifyGeminiWorkerHandshake(t) {
+  const root = makeTempDir(t);
+  const home = path.join(root, 'home');
+  const repoRoot = path.join(root, 'repo');
+  const fixtureSkill = path.join(repoRoot, 'skills', 'arb');
+  const arbSkill = fileURLToPath(new URL('../skills/arb/', import.meta.url));
+  fs.mkdirSync(path.join(fixtureSkill, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(fixtureSkill, 'src'));
+  fs.copyFileSync(path.join(arbSkill, 'SKILL.md'), path.join(fixtureSkill, 'SKILL.md'));
+  fs.copyFileSync(path.join(arbSkill, 'bin', 'arb-gemini-worker'), path.join(fixtureSkill, 'bin', 'arb-gemini-worker'));
+  for (const filename of ['gemini-worker.mjs', 'gemini-rpc.mjs', 'gemini-packet.mjs']) {
+    fs.copyFileSync(path.join(arbSkill, 'src', filename), path.join(fixtureSkill, 'src', filename));
+  }
+
+  const folder = path.join(root, 'Arb-0123456789ab');
+  fs.mkdirSync(folder, { mode: 0o700 });
+  syncRepository({ repoRoot, home, log: () => {} });
+  const installed = path.join(home, '.local', 'bin', 'arb-gemini-worker');
+  assert.equal(fs.lstatSync(installed).isSymbolicLink(), true);
+  assert.equal(fs.realpathSync(installed), path.join(fixtureSkill, 'bin', 'arb-gemini-worker'));
+  assert.equal(fs.statSync(installed).mode & 0o777, 0o755);
+  const input = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'arb_capabilities', arguments: {} } },
+  ].map((row) => JSON.stringify(row)).join('\n') + '\n';
+  const result = spawnSync(installed, [folder], {
+    cwd: root, encoding: 'utf8', input, timeout: 4000,
+    env: { HOME: home, PATH: path.dirname(process.execPath) },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(replies.map(({ id }) => id), [1, 2]);
+  assert.equal(replies[0].result.protocolVersion, '2025-11-25');
+  assert.equal(replies[1].result.isError, false);
+  const capability = JSON.parse(replies[1].result.content[0].text);
+  assert.equal(capability.folder, 'connected');
+  assert.equal(capability.role, 'cross_review');
+  assert.equal(capability.jobPresent, false);
+}

@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:${HOME:+$HOME/.local/bin:$HOME/.bun/bin:}/usr/bin:/bin"
+
+launcher=$0
+case "$launcher" in
+  /*) ;;
+  *) launcher="$PWD/$launcher" ;;
+esac
+while [ -L "$launcher" ]; do
+  link=$(readlink "$launcher")
+  case "$link" in
+    /*) launcher=$link ;;
+    *) launcher="$(dirname "$launcher")/$link" ;;
+  esac
+done
+worker_dir=$(CDPATH= cd -P "$(dirname "$launcher")/../src" && pwd -P)
+
+if command -v node >/dev/null 2>&1; then
+  exec node "$worker_dir/gemini-worker.mjs" "$@"
+fi
+exec bun "$worker_dir/gemini-worker.mjs" "$@"

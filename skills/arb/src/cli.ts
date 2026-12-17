@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import {
   AGY_MODEL_EFFORTS,
   CLAUDE_ALLOWED_EFFORTS,
@@ -13,6 +13,7 @@ import {
   ROUTE_PRESETS,
   classifyModelFamily,
   ensureArbDirs,
+  getArbHome,
   getArbPaths,
   loadConfig,
   parseAgyModelAndEffort,
@@ -47,6 +48,7 @@ import {
 import {
   ArbDatabase,
   ArbGuardError,
+  assertArtifactPathsAvailable,
   generateId,
   openReadonlyDatabase,
   queryAttemptsSummary,
@@ -91,6 +93,10 @@ import { runAgyEngine } from "./engines/agy.ts";
 import { runClaudeEngine } from "./engines/claude.ts";
 import { runCodexEngine } from "./engines/codex.ts";
 import { runPiEngine } from "./engines/pi.ts";
+import {
+  appendGeminiLog, canonicalPath, geminiReplyPath, guardGeminiArtifacts, prepareGeminiDispatch,
+  readGeminiChannel, setupGeminiLane, validateGeminiLane, type GeminiDispatch,
+} from "./engines/gemini-app.ts";
 import { resolveExecutable } from "./engines/types.ts";
 
 export interface CliContext {
@@ -119,10 +125,12 @@ ${h("Usage:")}
 
   ${c("arb run")} [--role <role>] (--brief <file.md> | --submit <name.md> < brief.txt)
           [--input-file <text-file>]... [--task <id>] [-C <dir>] [--write]
-          [--codex | --fallback-codex] [--engine <codex|claude|agy|pi>] [--model <id>] [--effort <tier>]
+          [--codex | --fallback-codex] [--engine <codex|claude|agy|pi|gemini-app>] [--model <id>] [--effort <tier>]
+          [--lane <name> --scope-file <path> [--claim-timeout <sec>]]
           [--max-rounds <N>] [--recover] [--resume <attempt-id> | --fork <attempt-id>]
           [--timeout <sec>] [--kill-on-timeout] [--detach] [--json]
 
+  ${c("arb gemini setup")} --lane <name> [--json]
   ${c("arb review")} --brief <impl-brief.md> [--task <id>] [-C <dir>]
              [--reply <reply.md>] [--scope <text>] [--base <git-rev>] [--extra-file <file.md>]
              [--important] [--effort <tier>] [--max-rounds <N>]
@@ -255,6 +263,7 @@ function allowedEffortText(engine: EngineName, model: string): string {
   }
   if (engine === "claude") return CLAUDE_ALLOWED_EFFORTS.join("|");
   if (engine === "codex") return CODEX_ALLOWED_EFFORTS.join("|");
+  if (engine === "gemini-app") return "app-default";
   return PI_ALLOWED_EFFORTS.join("|");
 }
 
@@ -295,7 +304,7 @@ function cmdConfig(asJson: boolean): number {
     const profileCell = isActive ? padAnsi(style.boldGreen(name), 14) : pad(name, 14);
     const effective =
       host.cli === "agy" ? parseAgyModelAndEffort(host.model, host.effort).slug : host.model;
-    const fam = classifyModelFamily(host.model);
+    const fam = classifyModelFamily(host.model, host.cli);
     const cliCell = padAnsi(colorEngineOrFamily(host.cli, host.cli), 7);
     const modelCell = padAnsi(colorEngineOrFamily(effective, fam), 30);
     const effortCell = padAnsi(
@@ -324,7 +333,7 @@ function cmdConfig(asJson: boolean): number {
       route.engine === "agy"
         ? `agy:${effectiveModel}`
         : `${route.engine}:${effectiveModel}@${route.effort}`;
-    const fam = classifyModelFamily(route.model);
+    const fam = classifyModelFamily(route.model, route.engine);
     const codexAlias =
       role in ROLE_CODEX_ROUTES ? ROLE_CODEX_ROUTES[role as KnownRole] : "codex-astra-xhigh";
     const backups =
@@ -399,7 +408,7 @@ function cmdSet(positionals: string[], flags: Record<string, string | boolean>):
     cfg.roles[roleName] = validated;
     const savedPath = saveConfig(cfg);
     process.stdout.write(
-      `${style.boldGreen("[arb]")} role.${style.bold(roleName)} = ${colorEngineOrFamily(`${validated.engine}:${validated.model}@${validated.effort}`, classifyModelFamily(validated.model))} (${colorSandbox(validated.sandbox)}) ${style.dim(`saved to ${savedPath}`)}\n`,
+      `${style.boldGreen("[arb]")} role.${style.bold(roleName)} = ${colorEngineOrFamily(`${validated.engine}:${validated.model}@${validated.effort}`, classifyModelFamily(validated.model, validated.engine))} (${colorSandbox(validated.sandbox)}) ${style.dim(`saved to ${savedPath}`)}\n`,
     );
     return 0;
   }
@@ -463,10 +472,18 @@ function stagedPromptPath(logsDir: string, attemptId: string): string {
   return path.join(logsDir, `${attemptId}.prompt.md`);
 }
 
+function logWorkerResult(attempt: AttemptRecord, append?: typeof appendGeminiLog): void {
+  const compact = attempt.compacted_count ? " compacted=" + attempt.compacted_count : "";
+  appendResultLine(attempt.result_path,
+    `[arb] finished attempt=${attempt.attempt_id} status=${attempt.status} verdict=${attempt.verdict ?? "-"} exit=${attempt.exit_code ?? 0}${compact} reply=${attempt.reply_path}`,
+    append);
+  if (attempt.error_message) appendResultLine(attempt.result_path, "[arb] error: " + attempt.error_message, append);
+}
+
 async function executeWorkerInProcess(attemptId: string, skillDir: string): Promise<number> {
   const paths = ensureArbDirs();
   const db = new ArbDatabase(paths.arbHome);
-  const stagedPrompt = stagedPromptPath(paths.logsDir, attemptId);
+  let stagedPrompt: string | undefined;
 
   try {
     const attempt = db.getAttempt(attemptId);
@@ -474,7 +491,17 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       throw new Error(`attempt not found: ${attemptId}`);
     }
     if (!db.bindAttemptPid(attemptId, process.pid)) return 1;
+    if (attempt.engine === "gemini-app") {
+      const finalized = await db.waitForGeminiSubmission(attemptId);
+      guardGeminiArtifacts(canonicalPath(paths.arbHome), attempt.worktree, attempt.repo_root ?? attempt.worktree, {
+        briefPath: attempt.brief_path, resultPath: attempt.result_path, replyPath: attempt.reply_path,
+      });
+      logWorkerResult(finalized, appendGeminiLog);
+      db.retireGeminiLane(attemptId);
+      return finalized.status === "completed" ? 0 : (finalized.exit_code ?? 1);
+    }
 
+    stagedPrompt = stagedPromptPath(paths.logsDir, attemptId);
     const effectiveBriefPath = fs.existsSync(stagedPrompt) ? stagedPrompt : attempt.brief_path;
     let resumeSessionId: string | undefined;
     let forkSessionId: string | undefined;
@@ -516,8 +543,11 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       res = await runClaudeEngine(engineCtx);
     } else if (attempt.engine === "agy") {
       res = await runAgyEngine(engineCtx);
-    } else {
+    } else if (attempt.engine === "pi") {
       res = await runPiEngine(engineCtx);
+    } else {
+      const engine: never = attempt.engine;
+      throw new Error("Unsupported worker engine: " + engine);
     }
 
     const endHead = currentGitHead(attempt.worktree) || null;
@@ -538,35 +568,29 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       errorMessage: res.errorMessage,
     });
 
-    const compactTag =
-      finalized.compacted_count && finalized.compacted_count > 0
-        ? ` compacted=${finalized.compacted_count}`
-        : "";
-    appendResultLine(
-      attempt.result_path,
-      `[arb] finished attempt=${finalized.attempt_id} status=${finalized.status} verdict=${finalized.verdict ?? "-"} exit=${finalized.exit_code ?? 0}${compactTag} reply=${finalized.reply_path}`,
-    );
-    if (finalized.error_message) {
-      appendResultLine(attempt.result_path, `[arb] error: ${finalized.error_message}`);
-    }
+    logWorkerResult(finalized);
 
     return finalized.status === "completed" ? 0 : (finalized.exit_code ?? 1);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     const attempt = db.getAttempt(attemptId);
     if (attempt) {
-      db.finalizeAttempt({
+      const finalized = db.finalizeAttempt({
         attemptId,
         exitCode: 1,
         replyText: "",
         errorMessage: msg,
       });
+      if (attempt.engine === "gemini-app") {
+        if (finalized.status !== "completed") db.retireGeminiLane(attemptId);
+        return finalized.exit_code ?? 1;
+      }
       appendResultLine(attempt.result_path, `[arb] worker fatal error: ${msg}`);
     }
     return 1;
   } finally {
     try {
-      fs.rmSync(stagedPrompt, { force: true });
+      if (stagedPrompt) fs.rmSync(stagedPrompt, { force: true });
     } catch {
       // Ignore cleanup error.
     }
@@ -574,7 +598,7 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
   }
 }
 
-function launchAttempt(opts: {
+async function launchAttempt(opts: {
   db: ArbDatabase;
   skillDir: string;
   taskId: string;
@@ -587,13 +611,14 @@ function launchAttempt(opts: {
   resumeFrom?: string;
   forkFrom?: string;
   maxReviewRounds?: number;
-}): AttemptRecord & { recovered?: true } {
-  const realWorktree = resolveWorktree(opts.worktree);
-  const repoRoot = resolveRepoRoot(realWorktree);
+  gemini?: { dispatch: GeminiDispatch; artifacts: ReturnType<typeof deriveArtifactPaths>; submitContents?: Buffer };
+}): Promise<AttemptRecord & { recovered?: true }> {
+  const realWorktree = opts.gemini ? opts.worktree : resolveWorktree(opts.worktree);
+  const repoRoot = canonicalPath(resolveRepoRoot(realWorktree));
   const projectSlug = computeProjectSlug(realWorktree);
-  const artifacts = deriveArtifactPaths(opts.briefPath);
+  const artifacts = opts.gemini?.artifacts ?? deriveArtifactPaths(opts.briefPath);
 
-  if (!fs.existsSync(artifacts.briefPath) || fs.statSync(artifacts.briefPath).size === 0) {
+  if (!opts.gemini?.submitContents && (!fs.existsSync(artifacts.briefPath) || fs.statSync(artifacts.briefPath).size === 0)) {
     throw new ArbGuardError("MISSING_BRIEF", `brief file missing or empty: ${artifacts.briefPath}`);
   }
 
@@ -605,9 +630,9 @@ function launchAttempt(opts: {
     return abs;
   });
 
-  const attemptId = generateId("att");
-  const startTreeHash = currentGitHead(realWorktree) || undefined;
-  const startSnapshot = captureCandidateSnapshot(realWorktree);
+  const attemptId = opts.gemini?.dispatch.manifest.attemptId ?? generateId("att");
+  const startSnapshot = opts.gemini?.dispatch.snapshot ?? captureCandidateSnapshot(realWorktree);
+  const startTreeHash = opts.gemini?.dispatch.snapshot.head ?? (currentGitHead(realWorktree) || undefined);
   const attempt = opts.db.createAttempt({
     attemptId,
     host: dispatchHost(opts.db.arbHome, resolveWorktree(), process.env, Date.now(), realWorktree),
@@ -630,11 +655,16 @@ function launchAttempt(opts: {
     candidateHash: startSnapshot?.fingerprint ?? null,
     candidateSnapshot: serializeCandidateSnapshot(startSnapshot),
     maxReviewRounds: opts.maxReviewRounds,
+    gemini: opts.gemini?.dispatch,
+    submitContents: opts.gemini?.submitContents,
   });
 
   if (attempt.attempt_id !== attemptId) {
+    opts.db.ensureCommittedReplyPublished(attempt);
     return { ...attempt, recovered: true };
   }
+
+  if (opts.gemini) return await launchGeminiWorker(opts.db, opts.skillDir, attempt);
 
   if (resolvedInputs.length > 0) {
     const sections = [fs.readFileSync(artifacts.briefPath, "utf8")];
@@ -678,6 +708,48 @@ function launchAttempt(opts: {
   return opts.db.getAttempt(attempt.attempt_id)!;
 }
 
+async function launchGeminiWorker(db: ArbDatabase, skillDir: string, attempt: AttemptRecord): Promise<AttemptRecord> {
+  let child: ChildProcess | undefined;
+  try {
+    const ready = db.db.transaction(() => {
+      if (db.getAttempt(attempt.attempt_id)?.status !== "running") return false;
+      guardGeminiArtifacts(db.arbHome, attempt.worktree, attempt.repo_root ?? attempt.worktree, {
+        briefPath: attempt.brief_path, resultPath: attempt.result_path, replyPath: attempt.reply_path,
+      });
+      appendResultHeader(attempt.result_path, {
+        attemptId: attempt.attempt_id, taskId: attempt.task_id, role: attempt.role, engine: attempt.engine,
+        model: attempt.requested_model, effort: attempt.requested_effort, permissionMode: attempt.permission_mode,
+      }, appendGeminiLog);
+      return true;
+    }).immediate();
+    if (!ready) {
+      db.retireGeminiLane(attempt.attempt_id);
+      return db.getAttempt(attempt.attempt_id)!;
+    }
+    const worker = spawn(process.execPath, [path.join(skillDir, "bin", "arb"), "_worker", attempt.attempt_id], {
+      cwd: "/", env: { ...process.env, ARB_HOME: db.arbHome }, detached: true, stdio: "ignore",
+    });
+    child = worker;
+    await new Promise<void>((resolve, reject) => {
+      worker.once("spawn", resolve);
+      worker.once("error", reject);
+    });
+    if (!worker.pid) throw new Error("Gemini worker started without a PID");
+    if (!db.bindAttemptPid(attempt.attempt_id, worker.pid) && db.getAttempt(attempt.attempt_id)?.status === "cancelled") {
+      worker.kill("SIGTERM");
+      db.retireGeminiLane(attempt.attempt_id);
+    }
+  } catch (error) {
+    if (child?.pid) child.kill("SIGTERM");
+    const message = error instanceof Error ? error.message : String(error);
+    db.finalizeAttempt({ attemptId: attempt.attempt_id, exitCode: 1, replyText: "", errorMessage: "GEMINI_SPAWN_FAILED: " + message });
+    db.retireGeminiLane(attempt.attempt_id);
+  } finally {
+    child?.unref();
+  }
+  return db.getAttempt(attempt.attempt_id)!;
+}
+
 async function waitForAttempts(opts: {
   attemptIds: string[];
   timeoutSec: number;
@@ -698,15 +770,18 @@ async function waitForAttempts(opts: {
       }
 
       const refreshed = opts.attemptIds.map((id) => db.getAttempt(id)!);
-      const stillRunning = refreshed.some((r) => r.status === "running");
+      const stillRunning = refreshed.some((r) => r.status === "running" || (r.engine === "gemini-app" && r.status === "unknown"));
 
       if (!stillRunning) {
+        const verifiedReplies = refreshed.map((attempt) => ({
+          attempt, reply: db.ensureCommittedReplyPublished(attempt),
+        }));
         if (opts.asJson) {
           process.stdout.write(
             `${JSON.stringify({ ...opts.extraJson, attempts: refreshed }, null, 2)}\n`,
           );
         } else {
-          for (const rec of refreshed) {
+          for (const { attempt: rec, reply } of verifiedReplies) {
             const compactInfo =
               rec.compacted_count && rec.compacted_count > 0 ? ` compacted=${rec.compacted_count}` : "";
             process.stdout.write(
@@ -730,6 +805,8 @@ async function waitForAttempts(opts: {
             }
             if (rec.error_message) {
               process.stderr.write(`[arb] error (${rec.attempt_id}): ${rec.error_message}\n`);
+            } else if (reply !== null) {
+              process.stdout.write(reply);
             } else if (rec.status === "completed" && fs.existsSync(rec.reply_path)) {
               process.stdout.write(`${fs.readFileSync(rec.reply_path, "utf8").trim()}\n`);
             }
@@ -769,7 +846,6 @@ async function cmdRun(
   ctx: CliContext,
   inputFiles: string[],
 ): Promise<number> {
-  const cfg = loadConfig();
   const briefFile = (typeof flags.brief === "string" ? flags.brief : positionals[0]) || "";
   const submit = typeof flags.submit === "string" ? flags.submit : "";
   if (Boolean(briefFile) === Boolean(submit)) {
@@ -778,6 +854,14 @@ async function cmdRun(
 
   const defaultRole = flags.write ? "implement" : "explore";
   const roleName = typeof flags.role === "string" ? flags.role : defaultRole;
+  if (flags.engine === "gemini-app") return await cmdRunGemini({ briefFile, submit, roleName, flags, ctx, inputFiles });
+
+  const configPreview = loadConfig(getArbHome(), { readOnly: true });
+  if (flags.engine === undefined && !flags.codex && configPreview.roles[roleName]?.engine === "gemini-app") {
+    return await cmdRunGemini({ briefFile, submit, roleName, flags, ctx, inputFiles });
+  }
+  rejectGeminiFlags(flags);
+  const cfg = loadConfig();
   const baseRoute = cfg.roles[roleName];
   if (!baseRoute && !(flags.engine && flags.model) && !flags.codex) {
     throw new ConfigValidationError(
@@ -883,7 +967,7 @@ async function cmdRun(
   const maxReviewRounds = parseMaxRounds(flags["max-rounds"]);
 
   const db = new ArbDatabase();
-  let launched: ReturnType<typeof launchAttempt>;
+  let launched: Awaited<ReturnType<typeof launchAttempt>>;
   try {
     const inheritedTaskId =
       typeof flags.task !== "string" && (resumeFrom || forkFrom)
@@ -894,7 +978,7 @@ async function cmdRun(
         ? flags.task
         : (inheritedTaskId ?? inferTaskIdFromBrief(briefArg));
 
-    launched = launchAttempt({
+    launched = await launchAttempt({
       db,
       skillDir: ctx.skillDir,
       taskId,
@@ -912,6 +996,95 @@ async function cmdRun(
     db.close();
   }
 
+  return await observeLaunchedAttempt(launched, flags);
+}
+
+function rejectGeminiFlags(flags: Record<string, string | boolean>): void {
+  for (const name of ["lane", "scope-file", "claim-timeout"]) {
+    if (Object.hasOwn(flags, name)) throw new ConfigValidationError("--" + name + " requires arb run --engine gemini-app");
+  }
+}
+
+async function cmdRunGemini(opts: {
+  briefFile: string; submit: string; roleName: string; flags: Record<string, string | boolean>;
+  ctx: CliContext; inputFiles: string[];
+}): Promise<number> {
+  const { briefFile, submit, roleName, flags, ctx, inputFiles } = opts;
+  for (const name of ["write", "codex", "fallback-codex", "important", "resume", "fork"]) {
+    if (Object.hasOwn(flags, name)) throw new ConfigValidationError("--" + name + " is unavailable for gemini-app");
+  }
+  const route = validateRoleRoute(roleName, {
+    engine: "gemini-app",
+    model: typeof flags.model === "string" ? flags.model : "app-selected",
+    effort: typeof flags.effort === "string" ? flags.effort : "app-default",
+    sandbox: (flags.sandbox ?? "read-only") as PermissionMode,
+  });
+  const lane = flags.lane;
+  validateGeminiLane(lane);
+  const scopeFile = flags["scope-file"];
+  if (typeof scopeFile !== "string" || !scopeFile) throw new ConfigValidationError("gemini-app requires --scope-file");
+  const claimTimeoutSec = flags["claim-timeout"] === undefined ? 900 : Number(flags["claim-timeout"]);
+  if (!Number.isFinite(claimTimeoutSec) || claimTimeoutSec <= 0) {
+    throw new ConfigValidationError("--claim-timeout requires a positive number of seconds");
+  }
+  const worktree = canonicalPath(resolveWorktree(typeof flags.C === "string" ? flags.C : undefined));
+  const repoRoot = canonicalPath(resolveRepoRoot(worktree));
+  const projectSlug = computeProjectSlug(worktree);
+  const arbHome = canonicalPath(getArbHome());
+  const paths = getArbPaths(arbHome);
+  if (submit && (submit !== path.basename(submit) || !submit.endsWith(".md") || submit === ".md")) {
+    throw new ConfigValidationError("--submit requires a Markdown filename in the project briefs directory");
+  }
+
+  const briefArg = submit ? path.join(paths.briefsRoot, projectSlug, submit) : briefFile;
+  const attemptId = generateId("att");
+  const requested = { ...deriveArtifactPaths(briefArg), replyPath: geminiReplyPath(briefArg, attemptId) };
+  const artifacts = guardGeminiArtifacts(arbHome, worktree, repoRoot, requested,
+    path.join(arbHome, "gemini-mac", "channels", lane));
+  const taskId = typeof flags.task === "string" ? flags.task : inferTaskIdFromBrief(briefArg);
+  const recover = Boolean(submit || flags.recover);
+  if (fs.existsSync(paths.dbPath)) {
+    const db = openReadonlyDatabase(paths.dbPath);
+    try {
+      assertArtifactPathsAvailable(db, artifacts.resultPath, artifacts.replyPath, {
+        recover: recover ? { project_slug: projectSlug, task_id: taskId, role: roleName, brief_path: artifacts.briefPath } : undefined,
+      });
+    } finally {
+      db.close();
+    }
+  }
+  let submitContents: Buffer | undefined;
+  if (submit) {
+    if (process.stdin.isTTY) throw new Error("--submit requires a brief on stdin");
+    submitContents = fs.readFileSync(0);
+    if (!submitContents.toString("utf8").trim()) throw new Error("--submit requires a nonempty brief on stdin");
+    if (fs.existsSync(artifacts.briefPath) && !fs.readFileSync(artifacts.briefPath).equals(submitContents)) {
+      throw new ArbGuardError("DISPATCH_MISMATCH", "use a fresh brief filename for changed content");
+    }
+  } else if (!fs.existsSync(artifacts.briefPath) || fs.statSync(artifacts.briefPath).size === 0) {
+    throw new ArbGuardError("MISSING_BRIEF", "brief file missing or empty: " + artifacts.briefPath);
+  }
+  const channel = readGeminiChannel(arbHome, lane, (folder) => guardGeminiArtifacts(arbHome, worktree, repoRoot, requested, folder));
+  const dispatch = prepareGeminiDispatch({
+    attemptId, arbHome, worktree, repoRoot, channel, scopeFile, inputFiles, claimTimeoutSec,
+  });
+  const db = new ArbDatabase(arbHome);
+  let launched: Awaited<ReturnType<typeof launchAttempt>>;
+  try {
+    launched = await launchAttempt({
+      db, worktree, roleName, taskId, route, briefPath: artifacts.briefPath, skillDir: ctx.skillDir, recover,
+      gemini: { dispatch, artifacts, submitContents },
+    });
+  } finally {
+    db.close();
+  }
+  return await observeLaunchedAttempt(launched, flags);
+}
+
+async function observeLaunchedAttempt(
+  launched: Awaited<ReturnType<typeof launchAttempt>>,
+  flags: Record<string, string | boolean>,
+): Promise<number> {
   if (flags.detach) {
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(launched, null, 2)}\n`);
@@ -919,6 +1092,9 @@ async function cmdRun(
       process.stdout.write(
         `[arb] ${launched.recovered ? "recovered" : "detached"} attempt-id: ${launched.attempt_id} status=${launched.status} pid=${launched.pid ?? "?"} result=${launched.result_path}\n`,
       );
+    }
+    if (launched.engine === "gemini-app" && (launched.status === "failed" || launched.status === "cancelled")) {
+      return launched.exit_code ?? 1;
     }
     return 0;
   }
@@ -942,6 +1118,8 @@ async function cmdReview(
   flags: Record<string, string | boolean>,
   ctx: CliContext,
 ): Promise<number> {
+  rejectGeminiFlags(flags);
+  if (flags.engine === "gemini-app") throw new ConfigValidationError("gemini-app requires arb run --role cross_review");
   const cfg = loadConfig();
   const implBrief = (typeof flags.brief === "string" ? flags.brief : positionals[0]) || "";
   if (!implBrief) {
@@ -1070,7 +1248,7 @@ async function cmdReview(
       return 0;
     }
 
-    const launched = launchAttempt({
+    const launched = await launchAttempt({
       db,
       skillDir: ctx.skillDir,
       taskId,
@@ -1636,6 +1814,17 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
         return await cmdHost(rest, flags, passthrough);
       case "run":
         return await cmdRun(rest, flags, ctx, inputFiles);
+      case "gemini": {
+        if (rest.length !== 1 || rest[0] !== "setup") throw new Error("usage: arb gemini setup --lane <name> [--json]");
+        const lane = flags.lane;
+        validateGeminiLane(lane);
+        const connection = setupGeminiLane({ arbHome: getArbHome(), skillDir: ctx.skillDir, lane });
+        process.stdout.write(flags.json
+          ? JSON.stringify(connection, null, 2) + "\n"
+          : [connection.name, connection.description, "Command " + JSON.stringify(connection.command) + " " +
+            JSON.stringify(connection.folder), "Connect only " + connection.folder, "Allow full file access OFF"].join("\n") + "\n");
+        return 0;
+      }
       case "review":
         return await cmdReview(rest, flags, ctx);
       case "cancel": {

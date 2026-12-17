@@ -116,6 +116,32 @@ as actual charges. Keep JSON intact when requested.
   arb quota
   arb handoff [codex-astra|codex-sol|claude-opus] [-C <worktree>]
   ```
+
+  ### Gemini Mac cross-review
+
+  Create a dedicated Local MCP lane and use the printed command and directory.
+  In a dedicated Gemini Mac Task, keep **Allow full file access** off and connect
+  only the printed `Arb-<12hex>` directory. Leave the existing `main` channel
+  untouched. Start with a synthetic Git fixture that has a tracked text change.
+
+  ```sh
+  arb gemini setup --lane p1-review
+  arb run -C "$fixture_repo" --task gemini-fixture --role cross_review \
+    --engine gemini-app --lane p1-review --scope-file "$fixture_scope" \
+    --brief "$fixture_brief" --json
+  ```
+
+  The scope JSON needs `version: 1`, a Git commit or revision in `base`, a
+  `targets` array of changed tracked paths relative to the repository, an
+  optional `context` array of tracked paths, and the review `question`.
+  The packet contains those file copies, the scoped diff and relevant test
+  changes. Keep the local brief outside the repository.
+
+  In Gemini, call `arb_next`, read listed files with `arb_read` as needed, and
+  use `arb_submit` once with a review or blocked reason. Verify the attempt and
+  its `<briefStem>.<attemptId>.reply.md` locally. `--claim-timeout` defaults to 900 seconds.
+  After an observer timeout, `arb wait <attempt-id>` reattaches to the same
+  attempt. `arb cancel <attempt-id>` ends the attempt and retires its packet.
   
   ### Launch, Waiting & Quota Discipline
   - **Single observer per job**: Foreground `arb run`, `arb review`, and `arb gate` already wait for completion. When the host harness backgrounds a foreground `arb` command after its sync threshold (e.g. AGY `run_command` `WaitMsBeforeAsync`), that managed task handle **is** the observer and wakes the host on exit — do **not** set short periodic `NotificationTimeoutSeconds`, do **not** poll `arb status`, and do **not** launch an extra `arb wait` while that background task is alive.

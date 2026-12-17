@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 
 export function containsPath(root: string, target: string): boolean {
   const rel = path.relative(path.resolve(root), path.resolve(target));
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
 
 export function overlappingTrees(a: string, b: string): boolean {
@@ -238,7 +238,10 @@ export function auditTestMutations(worktree: string, explicitBase?: string | nul
     { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
   );
   if (diff.status !== 0 || !diff.stdout) return { baseRev, mutations: [] };
+  return parseTestMutations(diff.stdout, baseRev);
+}
 
+export function parseTestMutations(diffText: string, baseRev: string): TestMutationAudit {
   const mutations: TestMutationFinding[] = [];
   let oldPath = "";
   let newPath = "";
@@ -265,7 +268,7 @@ export function auditTestMutations(worktree: string, explicitBase?: string | nul
     excerpt = [];
   };
 
-  for (const line of diff.stdout.split(/\r?\n/)) {
+  for (const line of diffText.split(/\r?\n/)) {
     if (line.startsWith("diff --git ")) {
       flushCurrent();
       oldPath = "";
@@ -358,7 +361,8 @@ function hashWorkingEntry(fullPath: string): { state: string; content: Buffer | 
   try {
     st = fs.lstatSync(fullPath);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { state: "deleted", content: null };
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { state: "deleted", content: null };
     throw err;
   }
   if (st.isSymbolicLink()) {

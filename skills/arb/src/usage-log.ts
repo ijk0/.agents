@@ -103,9 +103,11 @@ export async function readUsageLog(file: string, engine: EngineName, id: string)
         hourWrites = raw.cache_creation?.ephemeral_1h_input_tokens ?? 0;
         usage = counts(raw.input_tokens, raw.cache_read_input_tokens ?? 0,
           raw.cache_creation_input_tokens ?? 0, raw.output_tokens, false);
-      } else {
+      } else if (engine === "pi") {
         key = row.id ?? key;
         usage = counts(raw.input, raw.cacheRead ?? 0, raw.cacheWrite ?? 0, raw.output, false);
+      } else {
+        continue;
       }
     }
     const time = Date.parse(row.created_at ?? row.timestamp);

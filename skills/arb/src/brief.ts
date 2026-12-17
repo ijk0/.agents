@@ -70,8 +70,8 @@ export function appendResultHeader(
     effort: string;
     permissionMode: string;
   },
+  append?: (file: string, text: string) => void,
 ): void {
-  fs.mkdirSync(path.dirname(resultPath), { recursive: true });
   const ts = new Date().toISOString();
   const header = [
     "",
@@ -79,11 +79,16 @@ export function appendResultHeader(
     `[arb] attempt-id: ${meta.attemptId} task=${meta.taskId} role=${meta.role} engine=${meta.engine} model=${meta.model} effort=${meta.effort} mode=${meta.permissionMode}`,
     "",
   ].join("\n");
-  fs.appendFileSync(resultPath, header, "utf8");
+  if (append) append(resultPath, header);
+  else {
+    fs.mkdirSync(path.dirname(resultPath), { recursive: true });
+    fs.appendFileSync(resultPath, header, "utf8");
+  }
 }
 
-export function appendResultLine(resultPath: string, line: string): void {
-  fs.appendFileSync(resultPath, `${line}\n`, "utf8");
+export function appendResultLine(resultPath: string, line: string, append?: (file: string, text: string) => void): void {
+  if (append) append(resultPath, line + "\n");
+  else fs.appendFileSync(resultPath, line + "\n", "utf8");
 }
 
 /**

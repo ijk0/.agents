@@ -454,7 +454,10 @@ export function computeTaskReviewCoverage(opts: {
     tables.has("attempts") && hasAttemptStartTree
       ? (opts.sqlite
           .query(
-            "SELECT start_tree_hash FROM attempts WHERE project_slug = ? AND task_id = ? AND start_tree_hash IS NOT NULL AND start_tree_hash != '' ORDER BY rowid ASC LIMIT 1",
+            "SELECT start_tree_hash FROM attempts WHERE project_slug = ? AND task_id = ? " +
+              "AND start_tree_hash IS NOT NULL AND start_tree_hash != '' " +
+              (attemptCols.has("role") ? "AND role NOT IN ('cross_review', 'cross_review_alt') " : "") +
+              "ORDER BY rowid ASC LIMIT 1",
           )
           .get(opts.projectSlug, opts.taskId) as { start_tree_hash: string } | null)
       : null;

@@ -46,7 +46,7 @@ export function colorEngineOrFamily(text: string, familyOrEngine: string): strin
   const key = familyOrEngine.toLowerCase();
   if (key === "codex" || key === "gpt") return style.green(text);
   if (key === "claude") return style.yellow(text);
-  if (key === "agy" || key === "gemini") return style.cyan(text);
+  if (key === "agy" || key === "gemini" || key === "gemini-app") return style.cyan(text);
   if (key === "pi" || key === "deepseek") return style.magenta(text);
   return text;
 }
