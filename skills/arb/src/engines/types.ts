@@ -48,6 +48,7 @@ export interface EngineRunResult {
   replyText: string;
   engineSessionId?: string | null;
   observedModel?: string | null;
+  compactedCount?: number | null;
   errorMessage?: string | null;
 }
 

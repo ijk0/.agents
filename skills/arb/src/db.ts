@@ -25,6 +25,7 @@ export interface AttemptRecord {
   attempt_id: string;
   task_id: string;
   project_slug: string;
+  repo_root: string | null;
   worktree: string;
   role: string;
   engine: EngineName;
@@ -44,6 +45,10 @@ export interface AttemptRecord {
   status: AttemptStatus | "unknown";
   verdict: string | null;
   start_tree_hash: string | null;
+  end_tree_hash: string | null;
+  candidate_hash: string | null;
+  candidate_snapshot: string | null;
+  compacted_count: number | null;
   exit_code: number | null;
   error_message: string | null;
   started_at: string;
@@ -54,18 +59,58 @@ export interface GateRecord {
   gate_id: string;
   task_id: string;
   project_slug: string;
+  repo_root: string | null;
   worktree: string;
   command: string;
   start_tree_hash: string | null;
   tree_hash: string;
+  candidate_hash: string | null;
+  candidate_snapshot: string | null;
   log_path: string;
   status: "running" | "passed" | "failed";
   exit_code: number | null;
   fresh_reports: number;
   stale_reports: number;
+  tests_total: number | null;
+  tests_passed: number | null;
+  tests_failed: number | null;
+  tests_skipped: number | null;
   error_message: string | null;
   started_at_ms: number;
   finished_at_ms: number | null;
+}
+
+/**
+ * Open a SQLite ledger using a standard read-only connection (preserving WAL lock coordination).
+ * Translates WAL `-shm` directory permission denials into an explicit diagnostic instead of an
+ * opaque `SQLITE_CANTOPEN`.
+ */
+export function openReadonlyDatabase(dbPath: string): Database {
+  let db: Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    db.query("SELECT name FROM sqlite_master WHERE type='table' LIMIT 1").get();
+    return db;
+  } catch (err) {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error on failed open.
+    }
+    const code = (err as { code?: string })?.code ?? "";
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      code === "SQLITE_CANTOPEN" ||
+      code === "SQLITE_READONLY" ||
+      /unable to open database file|readonly|permission denied/i.test(msg)
+    ) {
+      throw new ArbGuardError(
+        "READONLY_DB_ACCESS",
+        `cannot open WAL ledger ${dbPath} in read-only mode (${code || msg}): SQLite WAL requires shared-memory (-shm) access in ${path.dirname(dbPath)}. Run outside a write-restricted sandbox or inspect a consistent 'sqlite3 .backup' snapshot.`,
+      );
+    }
+    throw err;
+  }
 }
 
 export class ArbGuardError extends Error {
@@ -123,6 +168,151 @@ export function generateId(prefix: string): string {
   return `${prefix}-${ts}-${rand}`;
 }
 
+export type GateSummaryRow = Pick<
+  GateRecord,
+  | "gate_id"
+  | "task_id"
+  | "project_slug"
+  | "worktree"
+  | "status"
+  | "tree_hash"
+  | "candidate_hash"
+  | "fresh_reports"
+  | "tests_total"
+  | "tests_passed"
+  | "tests_failed"
+  | "tests_skipped"
+  | "exit_code"
+  | "finished_at_ms"
+  | "log_path"
+  | "error_message"
+> & { missing_lock: boolean };
+
+export function queryAttemptsSummary(
+  sqlite: Database,
+  filters?: { projectSlug?: string; repoRoot?: string; taskId?: string; limit?: number },
+): AttemptRecord[] {
+  const tables = new Set(
+    (sqlite.query("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map(
+      (t) => t.name,
+    ),
+  );
+  if (!tables.has("attempts")) return [];
+  const cols = new Set(
+    (sqlite.query("PRAGMA table_info(attempts)").all() as { name: string }[]).map((c) => c.name),
+  );
+  const hasRepoRoot = cols.has("repo_root");
+
+  const clauses: string[] = [];
+  const params: (string | number)[] = [];
+  if (filters?.projectSlug && filters?.repoRoot) {
+    if (hasRepoRoot) {
+      clauses.push("(project_slug = ? OR repo_root = ?)");
+      params.push(filters.projectSlug, filters.repoRoot);
+    } else {
+      clauses.push("project_slug = ?");
+      params.push(filters.projectSlug);
+    }
+  } else if (filters?.projectSlug) {
+    clauses.push("project_slug = ?");
+    params.push(filters.projectSlug);
+  } else if (filters?.repoRoot) {
+    if (hasRepoRoot) {
+      clauses.push("repo_root = ?");
+      params.push(filters.repoRoot);
+    } else {
+      clauses.push("worktree = ?");
+      params.push(filters.repoRoot);
+    }
+  }
+  if (filters?.taskId) {
+    clauses.push("task_id = ?");
+    params.push(filters.taskId);
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const limit = filters?.limit ?? 30;
+  params.push(limit);
+  return sqlite
+    .query(`SELECT * FROM attempts ${where} ORDER BY rowid DESC LIMIT ?`)
+    .all(...params) as AttemptRecord[];
+}
+
+export function queryGateSummaries(
+  sqlite: Database,
+  filters?: { projectSlug?: string; repoRoot?: string; taskId?: string },
+): GateSummaryRow[] {
+  const tables = new Set(
+    (sqlite.query("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map(
+      (t) => t.name,
+    ),
+  );
+  if (!tables.has("gates")) return [];
+  const hasLocks = tables.has("worktree_locks");
+  const gateCols = new Set(
+    (sqlite.query("PRAGMA table_info(gates)").all() as { name: string }[]).map((c) => c.name),
+  );
+  const hasRepoRoot = gateCols.has("repo_root");
+  const hasCandidateHash = gateCols.has("candidate_hash");
+  const hasFreshReports = gateCols.has("fresh_reports");
+  const hasJunit =
+    gateCols.has("tests_total") &&
+    gateCols.has("tests_passed") &&
+    gateCols.has("tests_failed") &&
+    gateCols.has("tests_skipped");
+
+  const clauses: string[] = [];
+  const params: string[] = [];
+  if (filters?.projectSlug && filters?.repoRoot) {
+    if (hasRepoRoot) {
+      clauses.push("(g.project_slug = ? OR g.repo_root = ?)");
+      params.push(filters.projectSlug, filters.repoRoot);
+    } else {
+      clauses.push("g.project_slug = ?");
+      params.push(filters.projectSlug);
+    }
+  } else if (filters?.projectSlug) {
+    clauses.push("g.project_slug = ?");
+    params.push(filters.projectSlug);
+  } else if (filters?.repoRoot) {
+    if (hasRepoRoot) {
+      clauses.push("g.repo_root = ?");
+      params.push(filters.repoRoot);
+    } else {
+      clauses.push("g.worktree = ?");
+      params.push(filters.repoRoot);
+    }
+  }
+  if (filters?.taskId) {
+    clauses.push("g.task_id = ?");
+    params.push(filters.taskId);
+  }
+
+  const scopeSql = clauses.length > 0 ? clauses.join(" AND ") : "1 = 1";
+  const allParams = [...params, ...params];
+  type RawRow = Omit<GateSummaryRow, "missing_lock"> & { missing_lock: number };
+
+  const rows = sqlite
+    .query<RawRow, string[]>(`
+      WITH recent AS (
+        SELECT g.rowid AS n FROM gates g WHERE (${scopeSql}) AND g.status != 'running'
+        ORDER BY g.rowid DESC LIMIT 10
+      )
+      SELECT g.gate_id, g.task_id, g.project_slug, g.worktree, g.status, g.tree_hash,
+             ${hasCandidateHash ? "g.candidate_hash" : "NULL AS candidate_hash"},
+             ${hasFreshReports ? "g.fresh_reports" : "0 AS fresh_reports"},
+             ${hasJunit ? "g.tests_total, g.tests_passed, g.tests_failed, g.tests_skipped" : "NULL AS tests_total, NULL AS tests_passed, NULL AS tests_failed, NULL AS tests_skipped"},
+             g.exit_code, g.finished_at_ms, g.log_path, g.error_message,
+             ${hasLocks ? "(g.status = 'running' AND l.owner_id IS NULL)" : "(g.status = 'running')"} AS missing_lock
+      FROM gates g
+      ${hasLocks ? "LEFT JOIN worktree_locks l ON l.lock_kind = 'gate' AND l.worktree = g.worktree AND l.owner_id = g.gate_id" : ""}
+      WHERE (g.status = 'running' AND (${scopeSql})) OR g.rowid IN (SELECT n FROM recent)
+      ORDER BY g.rowid DESC
+    `)
+    .all(...allParams);
+
+  return rows.map((g) => ({ ...g, missing_lock: Boolean(g.missing_lock) }));
+}
+
 export class ArbDatabase {
   readonly arbHome: string;
   readonly logsDir: string;
@@ -133,111 +323,158 @@ export class ArbDatabase {
     this.arbHome = paths.arbHome;
     this.logsDir = paths.logsDir;
     this.db = new Database(paths.dbPath, { create: true });
-    // Opening the WAL can itself contend with another arb process.
+    // Opening the WAL and running concurrent migrations can contend across parallel arb invocations.
     this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.initSchema();
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        this.db.exec("PRAGMA journal_mode = WAL;");
+        this.initSchema();
+        break;
+      } catch (err) {
+        const code = (err as { code?: string })?.code ?? "";
+        const msg = err instanceof Error ? err.message : String(err);
+        if (attempt < 8 && (code === "SQLITE_BUSY" || /database is locked/i.test(msg))) {
+          Bun.sleepSync(25 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
   }
 
   private initSchema(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS attempts (
-        attempt_id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL,
-        project_slug TEXT NOT NULL,
-        worktree TEXT NOT NULL,
-        role TEXT NOT NULL,
-        engine TEXT NOT NULL,
-        requested_model TEXT NOT NULL,
-        requested_effort TEXT NOT NULL,
-        observed_model TEXT,
-        model_family TEXT NOT NULL,
-        permission_mode TEXT NOT NULL,
-        resume_from TEXT,
-        fork_from TEXT,
-        engine_session_id TEXT,
-        brief_path TEXT NOT NULL,
-        result_path TEXT NOT NULL,
-        reply_path TEXT NOT NULL,
-        pid INTEGER,
-        engine_pid INTEGER,
-        status TEXT NOT NULL,
-        verdict TEXT,
-        start_tree_hash TEXT,
-        end_tree_hash TEXT,
-        exit_code INTEGER,
-        error_message TEXT,
-        started_at TEXT NOT NULL,
-        finished_at TEXT
+    // Acquire the SQLite write lock BEFORE inspecting table_info so concurrent initial
+    // startups serialize migrations cleanly instead of racing on ALTER TABLE.
+    this.db.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS attempts (
+          attempt_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          project_slug TEXT NOT NULL,
+          repo_root TEXT,
+          worktree TEXT NOT NULL,
+          role TEXT NOT NULL,
+          engine TEXT NOT NULL,
+          requested_model TEXT NOT NULL,
+          requested_effort TEXT NOT NULL,
+          observed_model TEXT,
+          model_family TEXT NOT NULL,
+          permission_mode TEXT NOT NULL,
+          resume_from TEXT,
+          fork_from TEXT,
+          engine_session_id TEXT,
+          brief_path TEXT NOT NULL,
+          result_path TEXT NOT NULL,
+          reply_path TEXT NOT NULL,
+          pid INTEGER,
+          engine_pid INTEGER,
+          status TEXT NOT NULL,
+          verdict TEXT,
+          start_tree_hash TEXT,
+          end_tree_hash TEXT,
+          candidate_hash TEXT,
+          candidate_snapshot TEXT,
+          compacted_count INTEGER,
+          exit_code INTEGER,
+          error_message TEXT,
+          started_at TEXT NOT NULL,
+          finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts (project_slug, task_id);
+        CREATE INDEX IF NOT EXISTS idx_attempts_worktree ON attempts (worktree, status);
+        CREATE INDEX IF NOT EXISTS idx_attempts_brief ON attempts (brief_path);
+
+        CREATE TABLE IF NOT EXISTS attempt_hosts (
+          attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+          worktree TEXT NOT NULL,
+          session TEXT NOT NULL,
+          source TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS gates (
+          gate_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          project_slug TEXT NOT NULL,
+          repo_root TEXT,
+          worktree TEXT NOT NULL,
+          command TEXT NOT NULL,
+          start_tree_hash TEXT,
+          tree_hash TEXT NOT NULL DEFAULT '',
+          candidate_hash TEXT,
+          candidate_snapshot TEXT,
+          log_path TEXT NOT NULL,
+          status TEXT NOT NULL,
+          exit_code INTEGER,
+          fresh_reports INTEGER NOT NULL DEFAULT 0,
+          stale_reports INTEGER NOT NULL DEFAULT 0,
+          tests_total INTEGER,
+          tests_passed INTEGER,
+          tests_failed INTEGER,
+          tests_skipped INTEGER,
+          error_message TEXT,
+          started_at_ms INTEGER NOT NULL,
+          finished_at_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_gates_task ON gates (project_slug, task_id);
+
+        CREATE TABLE IF NOT EXISTS worktree_locks (
+          worktree TEXT NOT NULL,
+          lock_kind TEXT NOT NULL,
+          owner_id TEXT NOT NULL,
+          pid INTEGER NOT NULL,
+          acquired_at TEXT NOT NULL,
+          pgid INTEGER,
+          PRIMARY KEY (worktree, lock_kind)
+        );
+      `);
+
+      const cols = new Set(
+        (this.db.query("PRAGMA table_info(attempts)").all() as { name: string }[]).map((c) => c.name),
       );
-      CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts (project_slug, task_id);
-      CREATE INDEX IF NOT EXISTS idx_attempts_worktree ON attempts (worktree, status);
-      CREATE INDEX IF NOT EXISTS idx_attempts_brief ON attempts (brief_path);
+      const addAttemptColumns: [string, string][] = [
+        ["engine_pid", "INTEGER"],
+        ["fork_from", "TEXT"],
+        ["start_tree_hash", "TEXT"],
+        ["end_tree_hash", "TEXT"],
+        ["repo_root", "TEXT"],
+        ["candidate_hash", "TEXT"],
+        ["candidate_snapshot", "TEXT"],
+        ["compacted_count", "INTEGER"],
+      ];
+      for (const [col, sqlType] of addAttemptColumns) {
+        if (!cols.has(col)) {
+          this.db.exec(`ALTER TABLE attempts ADD COLUMN ${col} ${sqlType}`);
+        }
+      }
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_attempts_repo ON attempts (repo_root, task_id)");
 
-      CREATE TABLE IF NOT EXISTS attempt_hosts (
-        attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
-        worktree TEXT NOT NULL,
-        session TEXT NOT NULL,
-        source TEXT NOT NULL
+      const gateCols = new Set(
+        (this.db.query("PRAGMA table_info(gates)").all() as { name: string }[]).map((c) => c.name),
       );
+      const addGateColumns: [string, string][] = [
+        ["start_tree_hash", "TEXT"],
+        ["repo_root", "TEXT"],
+        ["candidate_hash", "TEXT"],
+        ["candidate_snapshot", "TEXT"],
+        ["tests_total", "INTEGER"],
+        ["tests_passed", "INTEGER"],
+        ["tests_failed", "INTEGER"],
+        ["tests_skipped", "INTEGER"],
+      ];
+      for (const [col, sqlType] of addGateColumns) {
+        if (!gateCols.has(col)) {
+          this.db.exec(`ALTER TABLE gates ADD COLUMN ${col} ${sqlType}`);
+        }
+      }
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_gates_repo ON gates (repo_root, task_id)");
 
-      CREATE TABLE IF NOT EXISTS gates (
-        gate_id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL,
-        project_slug TEXT NOT NULL,
-        worktree TEXT NOT NULL,
-        command TEXT NOT NULL,
-        start_tree_hash TEXT,
-        tree_hash TEXT NOT NULL DEFAULT '',
-        log_path TEXT NOT NULL,
-        status TEXT NOT NULL,
-        exit_code INTEGER,
-        fresh_reports INTEGER NOT NULL DEFAULT 0,
-        stale_reports INTEGER NOT NULL DEFAULT 0,
-        error_message TEXT,
-        started_at_ms INTEGER NOT NULL,
-        finished_at_ms INTEGER
+      const lockCols = new Set(
+        (this.db.query("PRAGMA table_info(worktree_locks)").all() as { name: string }[]).map((c) => c.name),
       );
-      CREATE INDEX IF NOT EXISTS idx_gates_task ON gates (project_slug, task_id);
-
-      CREATE TABLE IF NOT EXISTS worktree_locks (
-        worktree TEXT NOT NULL,
-        lock_kind TEXT NOT NULL,
-        owner_id TEXT NOT NULL,
-        pid INTEGER NOT NULL,
-        acquired_at TEXT NOT NULL,
-        pgid INTEGER,
-        PRIMARY KEY (worktree, lock_kind)
-      );
-    `);
-
-    const cols = new Set(
-      (this.db.query("PRAGMA table_info(attempts)").all() as { name: string }[]).map((c) => c.name),
-    );
-    if (!cols.has("engine_pid")) {
-      this.db.exec("ALTER TABLE attempts ADD COLUMN engine_pid INTEGER");
-    }
-    if (!cols.has("fork_from")) {
-      this.db.exec("ALTER TABLE attempts ADD COLUMN fork_from TEXT");
-    }
-    if (!cols.has("start_tree_hash")) {
-      this.db.exec("ALTER TABLE attempts ADD COLUMN start_tree_hash TEXT");
-    }
-
-    const gateCols = new Set(
-      (this.db.query("PRAGMA table_info(gates)").all() as { name: string }[]).map((c) => c.name),
-    );
-    if (!gateCols.has("start_tree_hash")) {
-      this.db.exec("ALTER TABLE gates ADD COLUMN start_tree_hash TEXT");
-    }
-
-    const lockCols = this.db.query<{ name: string }, []>("PRAGMA table_info(worktree_locks)");
-    const hasPgid = () => lockCols.all().some((col) => col.name === "pgid");
-    if (!hasPgid()) {
-      this.db.transaction(() => {
-        if (!hasPgid()) this.db.exec("ALTER TABLE worktree_locks ADD COLUMN pgid INTEGER");
-      }).immediate();
-    }
+      if (!lockCols.has("pgid")) {
+        this.db.exec("ALTER TABLE worktree_locks ADD COLUMN pgid INTEGER");
+      }
+    }).immediate();
   }
 
   close(): void {
@@ -251,42 +488,26 @@ export class ArbDatabase {
     );
   }
 
-  listAttempts(filters?: { projectSlug?: string; taskId?: string; limit?: number }): AttemptRecord[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (filters?.projectSlug) {
-      clauses.push("project_slug = ?");
-      params.push(filters.projectSlug);
-    }
-    if (filters?.taskId) {
-      clauses.push("task_id = ?");
-      params.push(filters.taskId);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limit = filters?.limit ?? 30;
-    params.push(limit);
-    return this.db
-      .query(`SELECT * FROM attempts ${where} ORDER BY rowid DESC LIMIT ?`)
-      .all(...params) as AttemptRecord[];
+  listAttempts(filters?: {
+    projectSlug?: string;
+    repoRoot?: string;
+    taskId?: string;
+    limit?: number;
+  }): AttemptRecord[] {
+    return queryAttemptsSummary(this.db, filters);
   }
 
-  listGates(projectSlug?: string, taskId?: string) {
-    const scope = "(?1 IS NULL OR g.project_slug = ?1) AND (?2 IS NULL OR g.task_id = ?2)";
-    type Summary = Pick<GateRecord, "gate_id" | "task_id" | "worktree" | "status" | "tree_hash" |
-      "exit_code" | "finished_at_ms" | "log_path" | "error_message"> & { missing_lock: number };
-    return this.db.query<Summary, [string | null, string | null]>(`
-      WITH recent AS (
-        SELECT g.rowid AS n FROM gates g WHERE ${scope} AND g.status != 'running'
-        ORDER BY g.rowid DESC LIMIT 10
+  listGates(projectSlug?: string, taskId?: string, repoRoot?: string): GateSummaryRow[] {
+    return queryGateSummaries(this.db, { projectSlug, repoRoot, taskId });
+  }
+
+  getTaskBaseCommit(projectSlug: string, taskId: string): string | null {
+    const row = this.db
+      .query(
+        "SELECT start_tree_hash FROM attempts WHERE project_slug = ? AND task_id = ? AND start_tree_hash IS NOT NULL AND start_tree_hash != '' ORDER BY rowid ASC LIMIT 1",
       )
-      SELECT g.gate_id, g.task_id, g.worktree, g.status, g.tree_hash, g.exit_code,
-             g.finished_at_ms, g.log_path, g.error_message,
-             (g.status = 'running' AND l.owner_id IS NULL) AS missing_lock
-      FROM gates g LEFT JOIN worktree_locks l ON l.lock_kind = 'gate'
-        AND l.worktree = g.worktree AND l.owner_id = g.gate_id
-      WHERE (g.status = 'running' AND ${scope}) OR g.rowid IN (SELECT n FROM recent)
-      ORDER BY g.rowid DESC
-    `).all(projectSlug ?? null, taskId ?? null).map(g => ({ ...g, missing_lock: !!g.missing_lock }));
+      .get(projectSlug, taskId) as { start_tree_hash: string } | null;
+    return row?.start_tree_hash ?? null;
   }
 
   countCompletedColdReviews(projectSlug: string, taskId: string): number {
@@ -443,6 +664,7 @@ export class ArbDatabase {
     recover?: boolean;
     taskId: string;
     projectSlug: string;
+    repoRoot?: string;
     worktree: string;
     role: string;
     engine: EngineName;
@@ -455,6 +677,8 @@ export class ArbDatabase {
     resultPath: string;
     replyPath: string;
     startTreeHash?: string;
+    candidateHash?: string | null;
+    candidateSnapshot?: string | null;
     maxReviewRounds?: number;
   }): AttemptRecord {
     this.refreshStaleRunningStates(opts.worktree);
@@ -547,17 +771,19 @@ export class ArbDatabase {
       this.db
         .query(
           `INSERT INTO attempts (
-            attempt_id, task_id, project_slug, worktree, role, engine,
+            attempt_id, task_id, project_slug, repo_root, worktree, role, engine,
             requested_model, requested_effort, observed_model, model_family,
             permission_mode, resume_from, fork_from, engine_session_id,
             brief_path, result_path, reply_path, pid, engine_pid,
-            status, verdict, start_tree_hash, exit_code, error_message, started_at, finished_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, 'running', NULL, ?, NULL, NULL, ?, NULL)`,
+            status, verdict, start_tree_hash, candidate_hash, candidate_snapshot,
+            exit_code, error_message, started_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, 'running', NULL, ?, ?, ?, NULL, NULL, ?, NULL)`,
         )
         .run(
           opts.attemptId,
           opts.taskId,
           opts.projectSlug,
+          opts.repoRoot ?? null,
           opts.worktree,
           opts.role,
           opts.engine,
@@ -571,6 +797,8 @@ export class ArbDatabase {
           opts.resultPath,
           opts.replyPath,
           opts.startTreeHash ?? null,
+          opts.candidateHash ?? null,
+          opts.candidateSnapshot ?? null,
           now,
         );
       if (opts.host) {
@@ -614,6 +842,10 @@ export class ArbDatabase {
     replyText: string;
     observedModel?: string | null;
     engineSessionId?: string | null;
+    endTreeHash?: string | null;
+    candidateHash?: string | null;
+    candidateSnapshot?: string | null;
+    compactedCount?: number | null;
     errorMessage?: string | null;
   }): AttemptRecord {
     return this.db.transaction(() => {
@@ -665,6 +897,10 @@ export class ArbDatabase {
                error_message = ?,
                observed_model = COALESCE(?, observed_model),
                engine_session_id = COALESCE(?, engine_session_id),
+               end_tree_hash = COALESCE(?, end_tree_hash),
+               candidate_hash = COALESCE(?, candidate_hash),
+               candidate_snapshot = COALESCE(?, candidate_snapshot),
+               compacted_count = COALESCE(?, compacted_count),
                finished_at = ?
            WHERE attempt_id = ?`,
         )
@@ -675,6 +911,10 @@ export class ArbDatabase {
           errorMessage,
           opts.observedModel ?? null,
           opts.engineSessionId ?? null,
+          opts.endTreeHash ?? null,
+          opts.candidateHash ?? null,
+          opts.candidateSnapshot ?? null,
+          opts.compactedCount ?? null,
           now,
           opts.attemptId,
         );
@@ -758,29 +998,36 @@ export class ArbDatabase {
     gateId: string;
     taskId: string;
     projectSlug: string;
+    repoRoot?: string;
     worktree: string;
     command: string;
     startTreeHash: string;
     treeHash: string;
+    candidateHash?: string | null;
+    candidateSnapshot?: string | null;
     logPath: string;
     startedAtMs: number;
   }): void {
     this.db
       .query(
         `INSERT INTO gates (
-          gate_id, task_id, project_slug, worktree, command, start_tree_hash, tree_hash,
+          gate_id, task_id, project_slug, repo_root, worktree, command, start_tree_hash, tree_hash,
+          candidate_hash, candidate_snapshot,
           log_path, status, exit_code, fresh_reports, stale_reports,
           error_message, started_at_ms, finished_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, 0, 0, NULL, ?, NULL)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, 0, 0, NULL, ?, NULL)`,
       )
       .run(
         opts.gateId,
         opts.taskId,
         opts.projectSlug,
+        opts.repoRoot ?? null,
         opts.worktree,
         opts.command,
         opts.startTreeHash,
         opts.treeHash,
+        opts.candidateHash ?? null,
+        opts.candidateSnapshot ?? null,
         opts.logPath,
         opts.startedAtMs,
       );
@@ -791,14 +1038,24 @@ export class ArbDatabase {
     status: "passed" | "failed";
     exitCode: number;
     treeHash: string;
+    candidateHash?: string | null;
+    candidateSnapshot?: string | null;
     freshReports: number;
     staleReports: number;
+    testsTotal?: number | null;
+    testsPassed?: number | null;
+    testsFailed?: number | null;
+    testsSkipped?: number | null;
     errorMessage: string | null;
   }): GateRecord {
     this.db
       .query(
         `UPDATE gates
-         SET status = ?, exit_code = ?, tree_hash = ?, fresh_reports = ?, stale_reports = ?,
+         SET status = ?, exit_code = ?, tree_hash = ?,
+             candidate_hash = COALESCE(?, candidate_hash),
+             candidate_snapshot = COALESCE(?, candidate_snapshot),
+             fresh_reports = ?, stale_reports = ?,
+             tests_total = ?, tests_passed = ?, tests_failed = ?, tests_skipped = ?,
              error_message = ?, finished_at_ms = ?
          WHERE gate_id = ?`,
       )
@@ -806,8 +1063,14 @@ export class ArbDatabase {
         opts.status,
         opts.exitCode,
         opts.treeHash,
+        opts.candidateHash ?? null,
+        opts.candidateSnapshot ?? null,
         opts.freshReports,
         opts.staleReports,
+        opts.testsTotal ?? null,
+        opts.testsPassed ?? null,
+        opts.testsFailed ?? null,
+        opts.testsSkipped ?? null,
         opts.errorMessage,
         Date.now(),
         opts.gateId,

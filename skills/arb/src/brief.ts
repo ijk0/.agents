@@ -144,6 +144,7 @@ export interface PriorReviewContext {
   replyText: string;
   reviewedHead?: string | null;
   currentHead?: string | null;
+  changedFilesSincePrior?: string[];
 }
 
 export function buildReviewBrief(opts: {
@@ -153,6 +154,7 @@ export function buildReviewBrief(opts: {
   scope: string;
   extraFilePath?: string;
   priorReview?: PriorReviewContext;
+  testMutationSection?: string;
   outPath: string;
 }): string {
   const implAbs = path.resolve(opts.implBriefPath);
@@ -196,6 +198,14 @@ export function buildReviewBrief(opts: {
         `Fix delta since Round #${pr.round}: inspect \`git diff ${pr.reviewedHead} ${pr.currentHead}\` (plus any uncommitted working-tree edits via \`git diff ${pr.currentHead}\`).`,
       );
     }
+    if (pr.changedFilesSincePrior && pr.changedFilesSincePrior.length > 0) {
+      const shown = pr.changedFilesSincePrior.slice(0, 25).map((f) => `\`${f}\``).join(", ");
+      const more =
+        pr.changedFilesSincePrior.length > 25 ? ` (+${pr.changedFilesSincePrior.length - 25} more)` : "";
+      sections.push(
+        `Files changed since Round #${pr.round} (${pr.changedFilesSincePrior.length}): ${shown}${more}.`,
+      );
+    }
     sections.push(
       "",
       "This is a follow-up review. Focus on: (1) verifying whether every realistic blocker/major finding and reproduction from the prior review below is genuinely fixed, and (2) checking regressions introduced within the current fix scope. Do NOT re-audit unrelated unchanged areas or invent speculative new nits.",
@@ -207,7 +217,7 @@ export function buildReviewBrief(opts: {
   sections.push(
     "Output an issue list by severity (blocker / major / minor); if none, state explicitly \"no blockers found\".",
     "Only report TRUE issues reachable in realistic usage: before listing one, confirm the triggering input/state actually occurs in normal use. Do NOT report speculative extreme-edge-case findings, synthetic lock-pause/reflection micro-races, or over-defensive hardening nits.",
-    "Verify with evidence against REAL project seams (standalone compiler or targeted test runs writing temporary files ONLY under `$TMPDIR`), never against stubs and never via shared build daemons (such as Gradle) that contend with host gates. Re-run every reproduction named in the brief. Expected outputs regenerated from the implementation under review are not evidence of correctness.",
+    "Verify with evidence against REAL project seams (standalone compiler or targeted test runs writing temporary files ONLY under `$TMPDIR`), never against stubs and never via shared build daemons (such as Gradle) that contend with host gates. Re-run every reproduction named in the brief. Confirm new tests and probes run under active production configuration rather than legacy or test-only defaults, honor repository-level `AGENTS.md` / `CLAUDE.md` invariants, and never pass by shrinking pre-existing test inputs, loosening assertions, or skipping failing tests. Expected outputs regenerated from the implementation under review are not evidence of correctness.",
     verdictInstruction,
     "",
     `This review brief and referenced \`*.md\` / \`*.reply.md\` artifacts live OUTSIDE the repo at absolute paths under \`${briefsDir}/\`; read those by absolute path. Do not read \`*.result.md\` execution logs by default (exclude \`-g '!*.result.md'\` when searching \`${briefsDir}/\`); use targeted \`rg\` on a specific \`*.result.md\` only when diagnosing execution failures.`,
@@ -231,6 +241,10 @@ export function buildReviewBrief(opts: {
       "",
       body,
     );
+  }
+
+  if (opts.testMutationSection && opts.testMutationSection.trim()) {
+    sections.push("", opts.testMutationSection.trim());
   }
 
   sections.push("", "## Original Task / Fix Brief", `(\`${implAbs}\`)`, "", implText.trim());

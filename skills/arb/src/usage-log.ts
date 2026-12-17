@@ -118,7 +118,33 @@ export async function readUsageLog(file: string, engine: EngineName, id: string)
       model: typeof model === "string" && model ? model : null,
     });
   }
-  return { samples: [...samples.values()], incomplete };
+  return { samples: [...samples.values()], incomplete, lastModel: turnModel };
+}
+
+/**
+ * Scan an Antigravity host transcript for spawned subagent conversation IDs without
+ * retaining prompt or message prose.
+ */
+export async function findSpawnedAgySubagents(transcriptFile: string): Promise<string[]> {
+  if (!fs.existsSync(transcriptFile)) return [];
+  const ids = new Set<string>();
+  const lines = createInterface({ input: fs.createReadStream(transcriptFile), crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line.includes("subagent") && !line.includes("conversationId")) continue;
+    let row: Record<string, unknown>;
+    try {
+      row = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (row?.type !== "GENERIC" || typeof row.content !== "string") continue;
+    const re = /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([a-zA-Z0-9_-]+)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(row.content)) !== null) {
+      if (m[1]) ids.add(m[1]);
+    }
+  }
+  return [...ids];
 }
 
 export function usageFiles(arbHome: string, home: string, env: NodeJS.ProcessEnv, sessions: Set<string>) {

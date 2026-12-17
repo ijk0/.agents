@@ -5,7 +5,14 @@ import type { Readable, Writable } from "node:stream";
 import { text as readStreamText } from "node:stream/consumers";
 import { setImmediate } from "node:timers/promises";
 import { ArbDatabase, ArbGuardError, generateId, isProcessGroupAlive, type GateRecord } from "./db.ts";
-import { computeProjectSlug, currentGitHead, resolveWorktree } from "./tree.ts";
+import {
+  aggregateJunitFiles,
+  computeTaskReviewCoverage,
+  serializeCandidateSnapshot,
+  type JunitCounts,
+  type ReviewCoverageSummary,
+} from "./review-coverage.ts";
+import { captureCandidateSnapshot, computeProjectSlug, currentGitHead, resolveRepoRoot, resolveWorktree } from "./tree.ts";
 
 const INTERRUPT_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
 type InterruptSignal = keyof typeof INTERRUPT_EXIT_CODES;
@@ -40,7 +47,29 @@ async function terminateGroup(pgid: number): Promise<boolean> {
   return waitForGroupExit(pgid, 5000);
 }
 
-function findTestXmlFiles(rootDir: string): string[] {
+function looksLikeJunitXmlFile(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(8192);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (bytesRead <= 0) return false;
+    const head = buf.subarray(0, bytesRead).toString("utf8");
+    return /<(?:testsuites?|testcase)\b/i.test(head);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function findTestXmlFiles(rootDir: string, explicitReportDir: boolean): string[] {
   const results: string[] = [];
   if (!fs.existsSync(rootDir)) return results;
 
@@ -56,8 +85,13 @@ function findTestXmlFiles(rootDir: string): string[] {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         walk(full);
-      } else if (ent.isFile() && /^TEST-.*\.xml$/i.test(ent.name)) {
-        results.push(full);
+      } else if (ent.isFile() && /\.xml$/i.test(ent.name)) {
+        if (
+          /^TEST-.*\.xml$/i.test(ent.name) ||
+          (explicitReportDir && (/junit/i.test(ent.name) || looksLikeJunitXmlFile(full)))
+        ) {
+          results.push(full);
+        }
       }
     }
   }
@@ -74,7 +108,12 @@ export async function runHostGate(opts: {
   reportDir?: string;
   expectReports?: number;
   timeoutSec?: number;
-}): Promise<{ gate: GateRecord; summaryLines: string[]; interrupted: boolean }> {
+}): Promise<{
+  gate: GateRecord;
+  summaryLines: string[];
+  reviewCoverage: ReviewCoverageSummary;
+  interrupted: boolean;
+}> {
   if (opts.commandArgs.length === 0) {
     throw new ArbGuardError("INVALID_GATE_CMD", "arb gate requires a command after '--'");
   }
@@ -93,11 +132,15 @@ export async function runHostGate(opts: {
 
   const runDir = fs.realpathSync(opts.worktree);
   const realWorktree = resolveWorktree(runDir);
+  const repoRoot = resolveRepoRoot(realWorktree);
   const projectSlug = computeProjectSlug(realWorktree);
   const gateId = generateId("gate");
   const logPath = path.join(opts.db.logsDir, `${gateId}.log`);
   const markerPath = path.join(opts.db.logsDir, `${gateId}.start`);
   const startHead = currentGitHead(realWorktree);
+  const reportRoot = opts.reportDir ? path.resolve(runDir, opts.reportDir) : runDir;
+  const excludeUntrackedUnder = opts.reportDir ? [reportRoot] : undefined;
+  const startSnapshot = captureCandidateSnapshot(realWorktree, { excludeUntrackedUnder });
 
   let reserved = false;
   let pgid: number | null = null;
@@ -126,10 +169,13 @@ export async function runHostGate(opts: {
         gateId,
         taskId: opts.taskId,
         projectSlug,
+        repoRoot,
         worktree: realWorktree,
         command: JSON.stringify(opts.commandArgs),
         startTreeHash: startHead,
         treeHash: startHead,
+        candidateHash: startSnapshot?.fingerprint ?? null,
+        candidateSnapshot: serializeCandidateSnapshot(startSnapshot),
         logPath,
         startedAtMs: Date.now(),
       });
@@ -139,8 +185,10 @@ export async function runHostGate(opts: {
     let exitCode = 1;
     let errorMessage: string | null = null;
     let endHead = startHead;
+    let endSnapshot = startSnapshot;
     let freshReports = 0;
     let staleReports = 0;
+    let junitCounts: JunitCounts | null = null;
     let summaryLines: string[] = [];
     try {
       fs.mkdirSync(opts.db.logsDir, { recursive: true });
@@ -239,27 +287,42 @@ export async function runHostGate(opts: {
       if (errorMessage && exitCode === 0) exitCode = 1;
 
       const verifyReports = opts.reportDir !== undefined || opts.expectReports !== undefined;
-      const reportRoot = opts.reportDir ? path.resolve(runDir, opts.reportDir) : runDir;
-      const xmlFiles = verifyReports ? findTestXmlFiles(reportRoot) : [];
+      const xmlFiles = verifyReports ? findTestXmlFiles(reportRoot, opts.reportDir !== undefined) : [];
+      const freshReportFiles: string[] = [];
 
       for (const xml of xmlFiles) {
         const st = fs.statSync(xml);
         if (st.mtimeMs + 5 >= markerMtimeMs) {
-          freshReports += 1;
+          freshReportFiles.push(xml);
         } else {
           staleReports += 1;
         }
       }
+      freshReports = freshReportFiles.length;
+      junitCounts = verifyReports ? aggregateJunitFiles(freshReportFiles) : null;
 
       endHead = currentGitHead(realWorktree);
+      endSnapshot = captureCandidateSnapshot(realWorktree, { excludeUntrackedUnder });
+      const driftedPaths =
+        startSnapshot && endSnapshot && startSnapshot.fingerprint !== endSnapshot.fingerprint
+          ? [...new Set([...Object.keys(startSnapshot.dirty), ...Object.keys(endSnapshot.dirty)])]
+              .sort()
+              .filter((p) => startSnapshot.dirty[p] !== endSnapshot!.dirty[p])
+          : [];
+
       if (exitCode !== 0) {
         errorMessage ??= `command exited with code ${exitCode}`;
       } else if (startHead !== endHead) {
         errorMessage = `HEAD_CHANGED: gate started on ${startHead || "(none)"} and finished on ${endHead || "(none)"}`;
+      } else if (driftedPaths.length > 0 || (startSnapshot && endSnapshot && startSnapshot.fingerprint !== endSnapshot.fingerprint)) {
+        const detail = driftedPaths.length > 0 ? `: ${driftedPaths.slice(0, 8).join(", ")}` : "";
+        errorMessage = `INPUT_DRIFT: candidate files changed during gate execution${detail}`;
       } else if (verifyReports && staleReports > 0) {
         errorMessage = `STALE_TEST_REPORT: found ${staleReports} stale TEST-*.xml file(s) older than gate start marker in ${reportRoot}`;
       } else if (opts.expectReports !== undefined && freshReports < opts.expectReports) {
         errorMessage = `MISSING_TEST_REPORTS: expected at least ${opts.expectReports} fresh TEST-*.xml file(s), found ${freshReports}`;
+      } else if (verifyReports && junitCounts && junitCounts.failed > 0) {
+        errorMessage = `JUNIT_FAILURES: fresh JUnit XML reports recorded ${junitCounts.failed} failed/errored test(s)`;
       }
 
       const rawLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
@@ -293,16 +356,37 @@ export async function runHostGate(opts: {
       const cleanupError = `GATE_GROUP_ALIVE: process group ${pgid} could not be confirmed gone after cleanup; gate lock retained`;
       errorMessage = errorMessage ? `${errorMessage}\n${cleanupError}` : cleanupError;
     }
+    const gatePassed = exitCode === 0 && errorMessage === null;
+    // Never overwrite the gate record with a post-drift unverified candidate fingerprint.
+    const verifiedSnap = gatePassed ? (endSnapshot ?? startSnapshot) : startSnapshot;
     const gate = opts.db.finalizeGate({
       gateId,
-      status: exitCode === 0 && errorMessage === null ? "passed" : "failed",
-      exitCode,
+      status: gatePassed ? "passed" : "failed",
+      exitCode: gatePassed ? 0 : exitCode || 1,
       treeHash: endHead || startHead,
+      candidateHash: verifiedSnap?.fingerprint ?? null,
+      candidateSnapshot: serializeCandidateSnapshot(verifiedSnap),
       freshReports,
       staleReports,
+      testsTotal: junitCounts?.total ?? null,
+      testsPassed: junitCounts?.passed ?? null,
+      testsFailed: junitCounts?.failed ?? null,
+      testsSkipped: junitCounts?.skipped ?? null,
       errorMessage,
     });
-    return { gate, summaryLines, interrupted: shutdownCause !== undefined && shutdownCause !== "timeout" };
+    const reviewCoverage = computeTaskReviewCoverage({
+      sqlite: opts.db.db,
+      worktree: realWorktree,
+      projectSlug,
+      taskId: opts.taskId,
+      targetSnapshot: endSnapshot ?? startSnapshot,
+    });
+    return {
+      gate,
+      summaryLines,
+      reviewCoverage,
+      interrupted: shutdownCause !== undefined && shutdownCause !== "timeout",
+    };
   } finally {
     try {
       if (reserved) {

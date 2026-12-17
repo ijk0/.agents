@@ -44,9 +44,24 @@ import {
   renderQuotaBar,
   style,
 } from "./color.ts";
-import { ArbDatabase, ArbGuardError, generateId, type AttemptRecord } from "./db.ts";
+import {
+  ArbDatabase,
+  ArbGuardError,
+  generateId,
+  openReadonlyDatabase,
+  queryAttemptsSummary,
+  queryGateSummaries,
+  type AttemptRecord,
+  type GateSummaryRow,
+} from "./db.ts";
 import { runHostGate } from "./gate.ts";
 import { buildHandoffBundle } from "./handoff.ts";
+import {
+  computeTaskReviewCoverage,
+  parseCandidateSnapshot,
+  serializeCandidateSnapshot,
+  type ReviewCoverageSummary,
+} from "./review-coverage.ts";
 import { dispatchHost, usageReport } from "./usage.ts";
 import type { Tokens } from "./usage-log.ts";
 import type { Cost } from "./usage-cost.ts";
@@ -59,11 +74,17 @@ import {
   resolveActive5hBucketId,
 } from "./quota.ts";
 import {
+  auditTestMutations,
+  captureCandidateSnapshot,
   computeProjectSlug,
   containsPath,
   currentGitHead,
   defaultReviewScope,
+  diffCandidateSnapshots,
+  formatTestMutationSection,
   overlappingTrees,
+  resolveGitCommit,
+  resolveRepoRoot,
   resolveWorktree,
 } from "./tree.ts";
 import { runAgyEngine } from "./engines/agy.ts";
@@ -499,18 +520,31 @@ async function executeWorkerInProcess(attemptId: string, skillDir: string): Prom
       res = await runPiEngine(engineCtx);
     }
 
+    const endHead = currentGitHead(attempt.worktree) || null;
+    const endSnapshot =
+      attempt.permission_mode === "workspace-write"
+        ? captureCandidateSnapshot(attempt.worktree)
+        : undefined;
     const finalized = db.finalizeAttempt({
       attemptId: attempt.attempt_id,
       exitCode: res.exitCode,
       replyText: res.replyText,
       observedModel: res.observedModel,
       engineSessionId: res.engineSessionId,
+      endTreeHash: endHead,
+      candidateHash: endSnapshot ? endSnapshot.fingerprint : undefined,
+      candidateSnapshot: endSnapshot ? serializeCandidateSnapshot(endSnapshot) : undefined,
+      compactedCount: res.compactedCount ?? null,
       errorMessage: res.errorMessage,
     });
 
+    const compactTag =
+      finalized.compacted_count && finalized.compacted_count > 0
+        ? ` compacted=${finalized.compacted_count}`
+        : "";
     appendResultLine(
       attempt.result_path,
-      `[arb] finished attempt=${finalized.attempt_id} status=${finalized.status} verdict=${finalized.verdict ?? "-"} exit=${finalized.exit_code ?? 0} reply=${finalized.reply_path}`,
+      `[arb] finished attempt=${finalized.attempt_id} status=${finalized.status} verdict=${finalized.verdict ?? "-"} exit=${finalized.exit_code ?? 0}${compactTag} reply=${finalized.reply_path}`,
     );
     if (finalized.error_message) {
       appendResultLine(attempt.result_path, `[arb] error: ${finalized.error_message}`);
@@ -555,6 +589,7 @@ function launchAttempt(opts: {
   maxReviewRounds?: number;
 }): AttemptRecord & { recovered?: true } {
   const realWorktree = resolveWorktree(opts.worktree);
+  const repoRoot = resolveRepoRoot(realWorktree);
   const projectSlug = computeProjectSlug(realWorktree);
   const artifacts = deriveArtifactPaths(opts.briefPath);
 
@@ -572,12 +607,14 @@ function launchAttempt(opts: {
 
   const attemptId = generateId("att");
   const startTreeHash = currentGitHead(realWorktree) || undefined;
+  const startSnapshot = captureCandidateSnapshot(realWorktree);
   const attempt = opts.db.createAttempt({
     attemptId,
-    host: dispatchHost(opts.db.arbHome, resolveWorktree(), process.env, Date.now()),
+    host: dispatchHost(opts.db.arbHome, resolveWorktree(), process.env, Date.now(), realWorktree),
     recover: opts.recover,
     taskId: opts.taskId,
     projectSlug,
+    repoRoot,
     worktree: realWorktree,
     role: opts.roleName,
     engine: opts.route.engine,
@@ -590,6 +627,8 @@ function launchAttempt(opts: {
     resultPath: artifacts.resultPath,
     replyPath: artifacts.replyPath,
     startTreeHash,
+    candidateHash: startSnapshot?.fingerprint ?? null,
+    candidateSnapshot: serializeCandidateSnapshot(startSnapshot),
     maxReviewRounds: opts.maxReviewRounds,
   });
 
@@ -668,9 +707,27 @@ async function waitForAttempts(opts: {
           );
         } else {
           for (const rec of refreshed) {
+            const compactInfo =
+              rec.compacted_count && rec.compacted_count > 0 ? ` compacted=${rec.compacted_count}` : "";
             process.stdout.write(
-              `[arb] attempt=${rec.attempt_id} role=${rec.role} engine=${rec.engine} status=${rec.status}${rec.verdict ? ` verdict=${rec.verdict}` : ""} reply=${rec.reply_path}\n`,
+              `[arb] attempt=${rec.attempt_id} role=${rec.role} engine=${rec.engine} status=${rec.status}${rec.verdict ? ` verdict=${rec.verdict}` : ""}${compactInfo} reply=${rec.reply_path}\n`,
             );
+            if (rec.permission_mode === "workspace-write" && rec.status === "completed") {
+              if (rec.compacted_count && rec.compacted_count > 0) {
+                process.stdout.write(
+                  `[arb] notice (${rec.attempt_id}): worker session compacted ${rec.compacted_count} time(s); verify tail changes carefully\n`,
+                );
+              }
+              if (fs.existsSync(rec.worktree)) {
+                const taskBase = db.getTaskBaseCommit(rec.project_slug, rec.task_id) ?? rec.start_tree_hash;
+                const testAudit = auditTestMutations(rec.worktree, taskBase);
+                if (testAudit.mutations.length > 0) {
+                  process.stdout.write(
+                    `[arb] notice (${rec.attempt_id}): modified ${testAudit.mutations.length} pre-existing test/fixture file(s): ${testAudit.mutations.map((m) => m.path).join(", ")}\n`,
+                  );
+                }
+              }
+            }
             if (rec.error_message) {
               process.stderr.write(`[arb] error (${rec.attempt_id}): ${rec.error_message}\n`);
             } else if (rec.status === "completed" && fs.existsSync(rec.reply_path)) {
@@ -913,9 +970,20 @@ async function cmdReview(
     replyPath = implArtifacts.replyPath;
   }
 
-  const baseRev = typeof flags.base === "string" ? flags.base : undefined;
+  const rawBaseRev = typeof flags.base === "string" ? flags.base : undefined;
+  let baseRev: string | undefined;
+  if (rawBaseRev !== undefined) {
+    const resolvedBase = resolveGitCommit(worktree, rawBaseRev);
+    if (!resolvedBase) {
+      throw new ArbGuardError(
+        "INVALID_BASE_REV",
+        `cannot resolve --base revision "${rawBaseRev}" in ${worktree}`,
+      );
+    }
+    baseRev = resolvedBase;
+  }
   const scope =
-    typeof flags.scope === "string" ? flags.scope : defaultReviewScope(worktree, baseRev);
+    typeof flags.scope === "string" ? flags.scope : defaultReviewScope(worktree, rawBaseRev);
 
   const coldBase = cfg.roles.cold_review!;
   const coldRoute = validateRoleRoute("cold_review", {
@@ -956,7 +1024,14 @@ async function cmdReview(
       }
     }
 
+    const currentSnapshot = captureCandidateSnapshot(worktree);
     const prior = db.getLatestCompletedColdReview(projectSlug, taskId);
+    const priorSnap = prior
+      ? parseCandidateSnapshot(prior.attempt.candidate_snapshot, prior.attempt.candidate_hash)
+      : null;
+    const priorDiff =
+      priorSnap && currentSnapshot ? diffCandidateSnapshots(worktree, priorSnap, currentSnapshot) : null;
+    const changedFilesSincePrior = priorDiff && priorDiff.ok ? priorDiff.changedFiles : undefined;
     const priorReview =
       prior && fs.existsSync(prior.attempt.reply_path) && fs.statSync(prior.attempt.reply_path).size > 0
         ? {
@@ -966,8 +1041,13 @@ async function cmdReview(
             replyText: fs.readFileSync(prior.attempt.reply_path, "utf8").trim(),
             reviewedHead: prior.attempt.start_tree_hash,
             currentHead: currentGitHead(worktree) || null,
+            changedFilesSincePrior,
           }
         : undefined;
+
+    const effectiveBase = baseRev ?? db.getTaskBaseCommit(projectSlug, taskId);
+    const testAudit = auditTestMutations(worktree, effectiveBase);
+    const testMutationSection = formatTestMutationSection(testAudit);
 
     const reviewBriefPath = nextReviewBriefPath(implArtifacts.briefPath, "review");
     buildReviewBrief({
@@ -977,6 +1057,7 @@ async function cmdReview(
       scope,
       extraFilePath,
       priorReview,
+      testMutationSection,
       outPath: reviewBriefPath,
     });
 
@@ -1031,25 +1112,130 @@ async function cmdReview(
   }
 }
 
-function cmdStatus(flags: Record<string, string | boolean>): number {
-  const db = new ArbDatabase();
-  try {
-    const worktree = flags.all
-      ? undefined
-      : resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
-    db.refreshStaleRunningStates(worktree);
-    const projectSlug = worktree && computeProjectSlug(worktree);
-    const taskId = typeof flags.task === "string" ? flags.task : undefined;
+function formatCoverageLines(cov: ReviewCoverageSummary): string[] {
+  const out: string[] = [];
+  if (cov.status === "no_review") {
+    out.push(`[arb] review_coverage (${cov.taskId}): no completed cold_review`);
+  } else if (cov.status === "matched" && cov.latestReview) {
+    const rejectFlag = cov.unresolvedReject ? " [UNRESOLVED_REJECT]" : "";
+    out.push(
+      `[arb] review_coverage (${cov.taskId}): matched ${cov.latestReview.attemptId} (r${cov.latestReview.round} ${cov.latestReview.verdict ?? "-"})${rejectFlag}`,
+    );
+  } else if (cov.status === "unreviewed_delta" && cov.latestReview) {
+    const shown = cov.unreviewedFiles.slice(0, 8).join(", ");
+    const extra = cov.unreviewedFiles.length > 8 ? ` (+${cov.unreviewedFiles.length - 8} more)` : "";
+    out.push(
+      `[arb] review_coverage (${cov.taskId}): unreviewed_delta since ${cov.latestReview.attemptId} (r${cov.latestReview.round} ${cov.latestReview.verdict ?? "-"}) — ${cov.unreviewedFiles.length} file(s): ${shown}${extra}`,
+    );
+  } else if (cov.latestReview) {
+    out.push(
+      `[arb] review_coverage (${cov.taskId}): unverified since ${cov.latestReview.attemptId} (r${cov.latestReview.round} ${cov.latestReview.verdict ?? "-"})`,
+    );
+  }
+  if (cov.postRejectUntestedFix && cov.latestReview) {
+    out.push(
+      `[arb] warning (${cov.taskId}): POST_REJECT_UNTESTED_FIX — production files changed after REJECT review ${cov.latestReview.attemptId} without regression test updates`,
+    );
+  }
+  if (cov.baselineTestMutations.length > 0) {
+    out.push(
+      `[arb] notice (${cov.taskId}): baseline test/fixture mutations (${cov.baselineTestMutations.length}): ${cov.baselineTestMutations.map((m) => m.path).join(", ")}`,
+    );
+  }
+  return out;
+}
 
-    const attempts = db.listAttempts({ projectSlug, taskId, limit: 30 });
-    const gates = db.listGates(projectSlug, taskId);
-    const allLocks = db.db.query("SELECT * FROM worktree_locks").all() as { worktree: string }[];
-    const locks = worktree
-      ? allLocks.filter((lock) => overlappingTrees(lock.worktree, worktree))
-      : allLocks;
+function cmdStatus(flags: Record<string, string | boolean>): number {
+  const paths = getArbPaths();
+  const worktree = flags.all
+    ? undefined
+    : resolveWorktree(typeof flags.C === "string" ? flags.C : process.cwd());
+  const projectSlug = worktree && computeProjectSlug(worktree);
+  const taskId = typeof flags.task === "string" ? flags.task : undefined;
+
+  if (!fs.existsSync(paths.dbPath)) {
+    if (flags.json) {
+      process.stdout.write(
+        `${JSON.stringify({ projectSlug, attempts: [], locks: [], gates: [], reviewCoverage: [] }, null, 2)}\n`,
+      );
+    } else {
+      process.stdout.write(
+        `${style.boldCyan("arb status")} ${style.dim(`(${projectSlug || "all projects"})`)}\n  ${style.dim("(no attempts recorded)")}\n`,
+      );
+    }
+    return 0;
+  }
+
+  let writableDb: ArbDatabase | null = null;
+  try {
+    writableDb = new ArbDatabase(paths.arbHome);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/unable to open database file|readonly|permission denied|EACCES|EROFS/i.test(msg)) {
+      throw err;
+    }
+  }
+
+  const roSqlite = writableDb ? null : openReadonlyDatabase(paths.dbPath);
+  const sqlite = writableDb ? writableDb.db : roSqlite!;
+
+  try {
+    if (writableDb) {
+      writableDb.refreshStaleRunningStates(worktree);
+    }
+
+    let attempts: AttemptRecord[] = queryAttemptsSummary(sqlite, { projectSlug, taskId, limit: 30 });
+    let gates: GateSummaryRow[] = queryGateSummaries(sqlite, { projectSlug, taskId });
+    if (
+      taskId &&
+      worktree &&
+      attempts.length === 0 &&
+      gates.length === 0 &&
+      resolveRepoRoot(worktree) === worktree
+    ) {
+      attempts = queryAttemptsSummary(sqlite, { repoRoot: worktree, taskId, limit: 30 });
+      gates = queryGateSummaries(sqlite, { repoRoot: worktree, taskId });
+    }
+
+    const tables = new Set(
+      (sqlite.query("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map(
+        (t) => t.name,
+      ),
+    );
+    let locks: { worktree: string }[] = [];
+    if (tables.has("worktree_locks")) {
+      const allLocks = sqlite.query("SELECT * FROM worktree_locks").all() as { worktree: string }[];
+      locks = worktree
+        ? allLocks.filter((lock) => overlappingTrees(lock.worktree, worktree))
+        : allLocks;
+    }
+
+    const coverageTargets = new Map<string, { projectSlug: string; taskId: string; worktree: string }>();
+    for (const a of attempts) {
+      const key = `${a.project_slug}\0${a.task_id}`;
+      if (!coverageTargets.has(key) && coverageTargets.size < 5) {
+        coverageTargets.set(key, { projectSlug: a.project_slug, taskId: a.task_id, worktree: a.worktree });
+      }
+    }
+    for (const g of gates) {
+      const key = `${g.project_slug}\0${g.task_id}`;
+      if (!coverageTargets.has(key) && coverageTargets.size < 5) {
+        coverageTargets.set(key, { projectSlug: g.project_slug, taskId: g.task_id, worktree: g.worktree });
+      }
+    }
+    const reviewCoverage = [...coverageTargets.values()].map((t) =>
+      computeTaskReviewCoverage({
+        sqlite,
+        worktree: t.worktree,
+        projectSlug: t.projectSlug,
+        taskId: t.taskId,
+      }),
+    );
 
     if (flags.json) {
-      process.stdout.write(`${JSON.stringify({ projectSlug, attempts, locks, gates }, null, 2)}\n`);
+      process.stdout.write(
+        `${JSON.stringify({ projectSlug, attempts, locks, gates, reviewCoverage }, null, 2)}\n`,
+      );
       return 0;
     }
 
@@ -1060,9 +1246,10 @@ function cmdStatus(flags: Record<string, string | boolean>): number {
     ];
 
     for (const a of attempts) {
-      const routeText = `${a.engine}:${a.requested_model}@${a.requested_effort}`;
+      const routeText = `${a.engine}:${a.observed_model || a.requested_model}@${a.requested_effort}`;
+      const compactBadge = a.compacted_count && a.compacted_count > 0 ? ` [compacted=${a.compacted_count}]` : "";
       lines.push(
-        `  ${pad(a.attempt_id, 26)}  ${padAnsi(style.bold(a.task_id), 18)}  ${pad(a.role, 15)}  ${padAnsi(colorEngineOrFamily(routeText, a.model_family), 30)}  ${padAnsi(colorSandbox(a.permission_mode), 15)}  ${padAnsi(colorStatus(a.status), 10)}  ${colorVerdict(a.verdict)}`,
+        `  ${pad(a.attempt_id, 26)}  ${padAnsi(style.bold(a.task_id), 18)}  ${pad(a.role, 15)}  ${padAnsi(colorEngineOrFamily(routeText, a.model_family), 30)}  ${padAnsi(colorSandbox(a.permission_mode), 15)}  ${padAnsi(colorStatus(a.status), 10)}  ${colorVerdict(a.verdict)}${compactBadge}`,
       );
     }
     if (attempts.length === 0) {
@@ -1072,13 +1259,32 @@ function cmdStatus(flags: Record<string, string | boolean>): number {
     for (const g of gates) {
       const state = g.missing_lock ? "unverified (missing lock)" : g.status;
       const reason = g.error_message?.split("\n", 1)[0]?.slice(0, 120);
-      lines.push(`  ${g.gate_id}  ${g.task_id}  ${state}  ${g.tree_hash.slice(0, 12)}  ${g.worktree}${reason ? "  " + reason : ""}`);
+      const junitInfo =
+        g.tests_total !== null && g.tests_total !== undefined
+          ? `  tests=${g.tests_total}(pass=${g.tests_passed ?? 0},fail=${g.tests_failed ?? 0},skip=${g.tests_skipped ?? 0})`
+          : "";
+      const candInfo = g.candidate_hash ? `  cand=${g.candidate_hash.slice(0, 12)}` : "";
+      lines.push(
+        `  ${g.gate_id}  ${g.task_id}  ${state}  ${g.tree_hash.slice(0, 12)}${candInfo}${junitInfo}  ${g.worktree}${reason ? "  " + reason : ""}`,
+      );
+    }
+    const meaningfulCoverage = reviewCoverage.filter(
+      (c) => c.completedReviewRounds > 0 || c.baselineTestMutations.length > 0,
+    );
+    if (meaningfulCoverage.length > 0) {
+      lines.push("", style.bold("Review & Test Integrity Summary"));
+      for (const cov of meaningfulCoverage) {
+        for (const ln of formatCoverageLines(cov)) {
+          lines.push(`  ${ln}`);
+        }
+      }
     }
 
     process.stdout.write(`${lines.join("\n")}\n`);
     return 0;
   } finally {
-    db.close();
+    writableDb?.close();
+    roSqlite?.close();
   }
 }
 
@@ -1115,7 +1321,7 @@ async function cmdGate(
 
   const db = new ArbDatabase();
   try {
-    const { gate, summaryLines, interrupted } = await runHostGate({
+    const { gate, summaryLines, reviewCoverage, interrupted } = await runHostGate({
       db,
       taskId,
       worktree,
@@ -1126,11 +1332,19 @@ async function cmdGate(
     });
 
     if (flags.json) {
-      process.stdout.write(`${JSON.stringify({ gate, summaryLines }, null, 2)}\n`);
+      process.stdout.write(`${JSON.stringify({ gate, summaryLines, reviewCoverage }, null, 2)}\n`);
     } else {
+      const junitPart =
+        gate.tests_total !== null
+          ? ` tests=${gate.tests_total}(passed=${gate.tests_passed ?? 0},failed=${gate.tests_failed ?? 0},skipped=${gate.tests_skipped ?? 0})`
+          : "";
+      const candPart = gate.candidate_hash ? ` candidate=${gate.candidate_hash.slice(0, 12)}` : "";
       process.stdout.write(
-        `[arb] gate=${gate.gate_id} status=${gate.status} exit=${gate.exit_code} fresh_xml=${gate.fresh_reports} stale_xml=${gate.stale_reports} log=${gate.log_path}\n`,
+        `[arb] gate=${gate.gate_id} status=${gate.status} exit=${gate.exit_code} fresh_xml=${gate.fresh_reports} stale_xml=${gate.stale_reports}${junitPart}${candPart} log=${gate.log_path}\n`,
       );
+      for (const ln of formatCoverageLines(reviewCoverage)) {
+        process.stdout.write(`${ln}\n`);
+      }
       if (gate.error_message) {
         process.stderr.write(`[arb] gate error: ${gate.error_message}\n`);
       }
@@ -1167,7 +1381,7 @@ async function cmdUsage(args: string[], flags: Record<string, string | boolean>)
     return 0;
   }
 
-  const { worktree, hosts, tasks, coverage, totals, costs } = report;
+  const { worktree, hosts, subagents, tasks, coverage, totals, costs } = report;
   const columns = ["input", "cacheRead", "cacheWrite", "output", "total"] as const;
   const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
   const row = (label: string, t: Tokens | null, cost: Cost) => {
@@ -1182,24 +1396,32 @@ async function cmdUsage(args: string[], flags: Record<string, string | boolean>)
     style.bold([...columns, "est. USD"].map(k => k.padStart(14)).join("") + "  tokens (cache included in input)"),
     row("Workers", totals.workers, costs.workers),
     row("Host (whole sessions)", totals.host, costs.host),
+    ...(subagents.length > 0 ? [row("Subagents (host-spawned)", totals.subagents, costs.subagents)] : []),
     style.bold(row("Shown total", totals.combined, costs.combined)),
     "",
   ];
   for (const h of hosts) {
     lines.push(row(`${h.session} [${h.source}]${h.issue ? " " + h.issue : ""}`, h.tokens, h));
   }
+  for (const s of subagents) {
+    lines.push(row(`  ${s.session} [${s.source}]${s.issue ? " " + s.issue : ""}`, s.tokens, s));
+  }
   const showProject = !worktree || new Set(tasks.map(t => t.projectSlug)).size > 1;
   for (const task of tasks) {
     const n = task.attempts.filter(a => a.tokens).length;
     const label = (showProject ? task.projectSlug + "/" : "") + task.taskId;
-    lines.push(row(`${label} (${n}/${task.attempts.length})`, task.tokens, task));
+    const inferredTag = task.inferredRepo ? " [inferred-repo]" : "";
+    lines.push(row(`${label} (${n}/${task.attempts.length})${inferredTag}`, task.tokens, task));
     if (report.taskId) {
       for (const a of task.attempts) {
-        lines.push(row(`  ${a.attemptId} ${a.role} ${a.engine}:${a.model} ${a.status}${a.issue ? " [" + a.issue + "]" : ""}`, a.tokens, a));
+        const displayModel = a.observedModel || a.model;
+        const attInferred = a.inferredRepo ? " [inferred-repo]" : "";
+        lines.push(row(`  ${a.attemptId} ${a.role} ${a.engine}:${displayModel} ${a.status}${attInferred}${a.issue ? " [" + a.issue + "]" : ""}`, a.tokens, a));
       }
     }
   }
-  lines.push("", `Measured ${coverage.measured}/${coverage.attempts} attempts; ${coverage.partial} partial, ${coverage.running} running, ${coverage.unlinked} without host link.`);
+  const inferredNote = coverage.inferred ? `, ${coverage.inferred} inferred` : "";
+  lines.push("", `Measured ${coverage.measured}/${coverage.attempts} attempts; ${coverage.partial} partial, ${coverage.running} running, ${coverage.unlinked} without host link${inferredNote}.`);
   lines.push(`USD estimate at standard API prices (${report.pricing.asOf}); excludes missing usage.`);
   if (costs.combined.unpricedTokens) lines.push(`* Excludes ${costs.combined.unpricedTokens.toLocaleString("en-US")} unpriced tokens.`);
   if (!hosts.length && flags.host !== "none") lines.push("No host selected. Use --host <engine>:<session-id> for a known session.");

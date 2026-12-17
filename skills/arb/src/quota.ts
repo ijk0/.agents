@@ -173,6 +173,78 @@ export function resolveActive5hBucketId(modelName?: string): "gemini-5h" | "3p-5
   return "gemini-5h";
 }
 
+const MAX_FIRST_RECORD_BYTES = 8 * 1024 * 1024;
+const READ_CHUNK_BYTES = 65_536;
+
+function readFirstNonEmptyJsonLine(filePath: string): string | null {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const chunks: Buffer[] = [];
+    let offset = 0;
+    let totalBytes = 0;
+    let sawNonWhitespace = false;
+
+    while (totalBytes < MAX_FIRST_RECORD_BYTES) {
+      const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      totalBytes += bytesRead;
+
+      let start = 0;
+      if (!sawNonWhitespace) {
+        while (start < bytesRead && (buf[start] === 0x20 || buf[start] === 0x09 || buf[start] === 0x0d || buf[start] === 0x0a)) {
+          start += 1;
+        }
+        if (start >= bytesRead) continue;
+        sawNonWhitespace = true;
+      }
+
+      const nlIdx = buf.indexOf(0x0a, start);
+      if (nlIdx >= 0) {
+        chunks.push(Buffer.from(buf.subarray(start, nlIdx)));
+        return Buffer.concat(chunks).toString("utf8").trim();
+      }
+      chunks.push(Buffer.from(buf.subarray(start, bytesRead)));
+    }
+
+    return chunks.length > 0 ? Buffer.concat(chunks).toString("utf8").trim() : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+}
+
+export function detectAgySubagentParent(transcriptPath: string): string | null {
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return null;
+  try {
+    const firstLine = readFirstNonEmptyJsonLine(transcriptPath);
+    if (!firstLine || !firstLine.startsWith("{")) return null;
+    const first = JSON.parse(firstLine) as Record<string, unknown>;
+    if (first.type === "USER_INPUT") return null;
+    if (first.type === "SYSTEM_MESSAGE" && typeof first.content === "string") {
+      // Capture the entire non-whitespace sender token so `sender=conv/task-1` never
+      // backtracks to a partial prefix of `conv`.
+      const m = /\[Message\]\s+timestamp=\S+\s+sender=(\S+)/.exec(first.content);
+      const rawSender = m?.[1] ?? "";
+      if (rawSender && /^[a-zA-Z0-9_-]+$/.test(rawSender)) {
+        return rawSender;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function recordAgySessionMetadata(
   payload: Record<string, unknown>,
   arbHome = getArbHome(),
@@ -187,6 +259,11 @@ export function recordAgySessionMetadata(
   const transcriptPath =
     typeof payload.transcriptPath === "string" ? payload.transcriptPath : "";
   const modelName = typeof payload.modelName === "string" ? payload.modelName : "auto";
+  const explicitParent =
+    typeof payload.parentConversationId === "string" && payload.parentConversationId.trim()
+      ? payload.parentConversationId.trim()
+      : null;
+  const subagentParentId = explicitParent ?? detectAgySubagentParent(transcriptPath);
 
   const keys = wsList.map(ws => {
     try {
@@ -210,10 +287,24 @@ export function recordAgySessionMetadata(
         // Rebuild missing or malformed indexes. A read I/O failure must not overwrite history.
         if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       }
-      const entry: AgySessionRef = {
-        conversationId: convId, workspacePaths: wsList, transcriptPath, modelName, updatedAt: new Date().toISOString(),
-      };
-      for (const key of ["__latest__", ...keys]) store[key] = entry;
+      const nowIso = new Date().toISOString();
+      if (subagentParentId) {
+        // Subagent turns must never overwrite top-level workspace host entries; only refresh
+        // the parent host timestamp when the workspace is still bound to that parent session.
+        let touched = false;
+        for (const key of ["__latest__", ...keys]) {
+          if (store[key]?.conversationId === subagentParentId) {
+            store[key] = { ...store[key]!, updatedAt: nowIso };
+            touched = true;
+          }
+        }
+        if (!touched) return;
+      } else {
+        const entry: AgySessionRef = {
+          conversationId: convId, workspacePaths: wsList, transcriptPath, modelName, updatedAt: nowIso,
+        };
+        for (const key of ["__latest__", ...keys]) store[key] = entry;
+      }
       const tmp = indexPath + ".tmp";
       fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", { mode: 0o600 });
       fs.renameSync(tmp, indexPath);

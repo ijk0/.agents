@@ -143,10 +143,59 @@ export function summarizeCodexCommand(
 export interface CodexStreamState {
   engineSessionId: string | null;
   observedModel: string | null;
+  compactedCount: number;
   lastStreamReply: string;
   turnCompleted: boolean;
   sawJsonEvent: boolean;
   turnFailure: string | null;
+}
+
+function inspectCodexRolloutLog(sessionId: string): {
+  observedModel: string | null;
+  compactedCount: number;
+} {
+  if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) {
+    return { observedModel: null, compactedCount: 0 };
+  }
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  const roots = [path.join(codexHome, "sessions"), path.join(codexHome, "archived_sessions")];
+  let rolloutFile: string | null = null;
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    for (const rel of new Bun.Glob(`**/rollout-*${sessionId}.jsonl`).scanSync({ cwd: root })) {
+      const stem = path.basename(rel, ".jsonl");
+      const tailId = stem.replace(/^rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?/, "").split("_").pop();
+      if (tailId === sessionId) {
+        rolloutFile = path.join(root, rel);
+        break;
+      }
+    }
+    if (rolloutFile) break;
+  }
+  if (!rolloutFile) return { observedModel: null, compactedCount: 0 };
+
+  let observedModel: string | null = null;
+  let compactedCount = 0;
+  try {
+    const raw = fs.readFileSync(rolloutFile, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line) as Record<string, unknown>;
+        if (row.type === "compacted") {
+          compactedCount += 1;
+        } else if (row.type === "turn_context" && row.payload && typeof row.payload === "object") {
+          const m = (row.payload as Record<string, unknown>).model;
+          if (typeof m === "string" && m.trim()) observedModel = m.trim();
+        }
+      } catch {
+        // Ignore partial or malformed rollout lines.
+      }
+    }
+  } catch {
+    return { observedModel: null, compactedCount: 0 };
+  }
+  return { observedModel, compactedCount };
 }
 
 interface CodexStreamOptions {
@@ -158,6 +207,7 @@ interface CodexStreamOptions {
 export function createCodexStreamTracker(opts: CodexStreamOptions) {
   let engineSessionId: string | null = opts.initialSessionId ?? null;
   let observedModel: string | null = null;
+  let compactedCount = 0;
   let lastStreamReply = "";
   let turnCompleted = false;
   let sawJsonEvent = false;
@@ -231,6 +281,8 @@ export function createCodexStreamTracker(opts: CodexStreamOptions) {
           : "Codex reported turn.failed";
     } else if (type === "turn.completed") {
       turnCompleted = true;
+    } else if (type === "compacted" || type === "context.compacted") {
+      compactedCount += 1;
     }
 
     let sessionUpdated = false;
@@ -369,6 +421,7 @@ export function createCodexStreamTracker(opts: CodexStreamOptions) {
       return {
         engineSessionId,
         observedModel,
+        compactedCount,
         lastStreamReply,
         turnCompleted,
         sawJsonEvent,
@@ -409,6 +462,11 @@ export function createCodexOutput(opts: CodexStreamOptions & {
   function finish(exitCode: number): EngineRunResult {
     if (stdoutBuf.trim()) flushJsonLine(stdoutBuf);
     const state = tracker.snapshot();
+    const rollout = state.engineSessionId
+      ? inspectCodexRolloutLog(state.engineSessionId)
+      : { observedModel: null, compactedCount: 0 };
+    const finalObservedModel = state.observedModel ?? rollout.observedModel;
+    const finalCompactedCount = Math.max(state.compactedCount, rollout.compactedCount);
     let replyText = "";
     if (fs.existsSync(lastMsgFile)) {
       replyText = fs.readFileSync(lastMsgFile, "utf8").trim();
@@ -431,16 +489,18 @@ export function createCodexOutput(opts: CodexStreamOptions & {
           : null);
     const finalExit = exitCode || (errorMessage ? 1 : 0);
 
+    const compactSuffix = finalCompactedCount > 0 ? ` compacted=${finalCompactedCount}` : "";
     appendResultLine(
       resultPath,
-      `[arb:codex] done exit=${finalExit} session=${state.engineSessionId ?? "none"} observed=${state.observedModel ?? "unknown"}`,
+      `[arb:codex] done exit=${finalExit} session=${state.engineSessionId ?? "none"} observed=${finalObservedModel ?? "unknown"}${compactSuffix}`,
     );
 
     return {
       exitCode: finalExit,
       replyText,
       engineSessionId: state.engineSessionId,
-      observedModel: state.observedModel,
+      observedModel: finalObservedModel,
+      compactedCount: finalCompactedCount,
       errorMessage,
     };
   }

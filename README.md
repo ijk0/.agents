@@ -80,18 +80,24 @@ Assume 30-minute OpenAI and 5-minute Claude writes unless Claude reports
 1-hour writes. Estimates exclude tool fees, subscription terms, discounts,
 service-tier and long-context adjustments. Historical logs use the same rates.
 
-JSON includes `costUsd` and `unpricedTokens` for each host, task and attempt
-and under `costs.workers`, `costs.host` and `costs.combined`. An asterisk marks
-excluded tokens with no applicable price. A missing estimate is `null`.
+JSON includes `costUsd` and `unpricedTokens` for each host, host-spawned
+subagent, task and attempt and under `costs.workers`, `costs.host`,
+`costs.subagents` and `costs.combined`. An asterisk marks excluded tokens with
+no applicable price. A missing estimate is `null`.
 
 New dispatches record the host from `ARB_HOST_SESSION=<engine>:<id>`, a
-native session environment variable, or the same workspace's AGY hook index
-updated within five minutes (best effort). A worktree report also includes
-the current host or the latest indexed AGY session for that workspace.
-`--task` and `--all` use recorded links only. For historical jobs or concurrent
-hosts, use `--host codex:<id>`, `agy:<id>`, `claude:<id>` or `pi:<id>` to
-override host selection. Each host is counted once per report, in full,
-even if it handled multiple tasks. Do not sum host totals across task reports.
+native session environment variable, or the same workspace's (or main Git
+repository's) AGY hook index updated within five minutes (best effort, ignoring
+subagent hook invocations so top-level host bindings are preserved). Main-repo
+queries (`arb usage -C <repo>`) aggregate attempts across both active and
+deleted linked Git worktrees of that repository. AGY subagents spawned by a
+selected host are measured separately under `subagents` without double-counting.
+A worktree report also includes the current host or the latest indexed AGY
+session for that workspace. `--task` and `--all` use recorded links only. For
+historical jobs or concurrent hosts, use `--host codex:<id>`, `agy:<id>`,
+`claude:<id>` or `pi:<id>` to override host selection. Each host is counted
+once per report, in full, even if it handled multiple tasks. Do not sum host
+totals across task reports.
 
 ## Optional Antigravity Swarm with arb
 

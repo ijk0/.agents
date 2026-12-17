@@ -37,10 +37,11 @@ arb wait "$id" --json
 ```
 
 - AGY's async threshold is separate from arb's deadline (default 3600 s).
-  Keep the managed task handle and use completion notification where supported.
-  Otherwise stay attached. Never loop short waits, duplicate observers or
-  assume that a detached worker alone wakes a member. A monitor alert warrants
-  checking the existing task, not launching another job.
+  Keep the managed task handle and rely on its completion notification without
+  setting short periodic `NotificationTimeoutSeconds`. While the managed task is
+  alive, never poll `arb status`, loop short waits, or spawn a second `arb wait`
+  observer on top of a running foreground `arb` command. A monitor alert warrants
+  checking the existing task handle, not launching another job.
 - On interruption, missing output or a real deadline, check the managed task
   and `arb status -C "$tree" --task "$task" --json`. Reattach by ID only after
   the waiter ended and the attempt is still live. Preserve stderr. Waiter
@@ -68,7 +69,8 @@ arb review --task "$task" -C "$canonical" --base "$base_sha" --brief "$acceptanc
 ```
 
 Use `arb gate --json` with the agreed command. Keep the gate ID, revision,
-result and log path from its output. A missing lock proves no gate result.
-For an authorized landing, report the actual merged commit and its required
-post-merge gate separately. A passed worktree gate cannot cover a failed or
-missing landing gate. Preserve the failed run and identify any retry separately.
+candidate fingerprint, parsed JUnit `passed/skipped/failed` counts, review
+coverage delta, result and log path from its output. A missing lock proves no
+gate result. For an authorized landing, report the actual merged commit and its
+required post-merge gate separately. A passed worktree gate cannot cover a failed
+or missing landing gate. Preserve the failed run and identify any retry separately.

@@ -33,9 +33,11 @@ Accept whichever context the caller or session provides:
    Gradle) that contend with or overwrite host gate reports.
 5. **Foreground bounded probes**: run verification commands synchronously with
    explicit command timeouts rather than background `sleep`-polling loops.
-6. **Evidence integrity**: fixtures, golden outputs, or snapshots regenerated
-   from the implementation under review are not proof of correctness; loosened
-   thresholds or tolerances introduced to make checks pass are findings.
+6. **Evidence & baseline test integrity**: fixtures, golden outputs, or snapshots
+   regenerated from the implementation under review are not proof of correctness;
+   shrunk pre-existing test inputs, loosened assertions/tolerances, added skip/ignore
+   annotations, or tests running under legacy/test-only defaults instead of active
+   production configuration (and repository `AGENTS.md` / `CLAUDE.md` rules) are findings.
 7. **Realistic reachability**: report only concrete issues reachable in normal
    or realistic usage of the code. Confirm the triggering state/input path
    before listing a finding; omit speculative hardening nits and style churn.

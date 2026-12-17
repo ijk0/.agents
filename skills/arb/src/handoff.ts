@@ -3,7 +3,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { ensureArbDirs, getArbHome } from "./config.ts";
 import { ArbDatabase } from "./db.ts";
-import { getAgySessionsIndexPath, type AgySessionRef } from "./quota.ts";
+import { detectAgySubagentParent, getAgySessionsIndexPath, type AgySessionRef } from "./quota.ts";
 import { computeProjectSlug, resolveWorktree } from "./tree.ts";
 
 export interface HandoffBundle {
@@ -89,8 +89,13 @@ export function buildHandoffBundle(opts: {
   if (fs.existsSync(indexPath)) {
     try {
       const idx = JSON.parse(fs.readFileSync(indexPath, "utf8")) as Record<string, AgySessionRef>;
-      const hit = Object.values(idx).filter(ref => ref.workspacePaths?.some(ws =>
-        fs.existsSync(ws) && resolveWorktree(ws) === realWorktree) && fs.existsSync(ref.transcriptPath))
+      const hit = Object.values(idx)
+        .filter(
+          (ref) =>
+            ref.workspacePaths?.some((ws) => fs.existsSync(ws) && resolveWorktree(ws) === realWorktree) &&
+            fs.existsSync(ref.transcriptPath) &&
+            !detectAgySubagentParent(ref.transcriptPath),
+        )
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
       if (hit) {
         conversationId = hit.conversationId;

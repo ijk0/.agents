@@ -11,11 +11,13 @@ For `/arb usage` or `$arb usage`, run **only** `arb usage` and stop after the
 report. Pass through requested `--task <id>`, `-C <dir>`, `--all`, `--host
 <engine:id|none>` and `--json` as separate arguments. Do not dispatch, run
 gates or query quota. Report worker totals, measured/total attempts, missing
-data and host sessions separately. Host numbers cover **whole sessions**,
-including other work; never allocate them to individual tasks. Cache reads
-and writes are included in input. Include estimated USD for workers, host
-and the combined total. Flag unpriced tokens and missing sessions. Never
-present API estimates as actual charges. Keep JSON intact when requested.
+data, host sessions and host-spawned subagents separately. Host and subagent
+numbers cover **whole sessions**, including other work; never allocate them to
+individual tasks, and never double-count subagents already excluded from host
+or worker totals. Cache reads and writes are included in input. Include
+estimated USD for workers, host, subagents (when present) and the combined
+total. Flag unpriced tokens and missing sessions. Never present API estimates
+as actual charges. Keep JSON intact when requested.
 
 ## Operating Principles
 
@@ -51,18 +53,19 @@ present API estimates as actual charges. Keep JSON intact when requested.
   
   The host session's context window is the scarcest resource. Flooded with raw file dumps, build logs, or multi-round manual patching across compactions, decomposition and adjudication quality degrade rapidly.
   
-  - **Keep trivial work in the host**: a lookup of a known symbol/line range (`grep -n`, bounded `read_file`) or a tiny self-contained edit that is cheaper to do and verify directly than to brief a worker.
+  - **Keep trivial work in the host**: a lookup of a known symbol/line range (`grep -n`, bounded `read_file`) or a tiny non-logic edit (lint, docs, wiring, or adding a missing test case) that is cheaper to do and verify directly than to brief a worker.
   - **The host orchestrates; workers execute concrete heavy work**:
-    - **Implementation, multi-file refactors, debugging fixes, and ALL fix rounds on concurrency / lifecycle / state-machine code** → `arb run --role implement` (**`codex:gpt-6.2-sol@max`** by default). **Never** hand-patch complex state machines or lock ordering in the host session across review rounds.
+    - **Implementation, multi-file refactors, debugging fixes, and ALL production-code fix rounds (including post-Round-2 fixes)** → `arb run --role implement` (**`codex:gpt-6.2-sol@max`** by default). **Never** hand-patch production state machines, concurrency, or safety/domain logic in the host session across review rounds; keep each brief scoped to one cohesive subsystem boundary so workers finish without mid-session context compaction.
     - **Read-only repo exploration, slice audits, design reviews, and cold-read diff reviews** → **`codex:gpt-6.3-astra`** (`xhigh` for routine `explore`/`audit`/`cold_review`; `max` for `design_review` and `arb review --important`).
-    - **Host build/test gates** → `arb gate` on the host (unsandboxed, single build-tool mutex per worktree, full output logged to `~/.arb/logs/`, returning only exit status + bounded summary + optional `TEST-*.xml` freshness check).
-    - **Outside native swarm, use host subagents by exception only** for an optional native read-only `reviewer` (`agents/reviewer/SKILL.md`) on important initial implementation waves, or for host-only triage that worker sandboxes cannot reach. Never add a second opinion on fixes or design reviews.
+    - **Host build/test gates** → `arb gate` on the host (unsandboxed, single build-tool mutex per worktree, full output logged to `~/.arb/logs/`, returning exit status, bounded summary, parsed JUnit `passed/skipped/failed` counts, candidate fingerprint, and review coverage delta).
+    - **Risk-tiered host subagents (by exception outside native swarm)**: invoke the host's native read-only `reviewer` (`agents/reviewer/SKILL.md`) in parallel **only on high-risk initial waves** (concurrency, lock ordering, state-machine lifecycle, or safety/authority arbitration), or for host-only triage unreachable from worker sandboxes. Skip native reviewer subagents on routine UI/config/localized waves and on **all** fix rounds or design reviews.
   - **Honor explicit user engine/model choices** (`--codex`, `--engine`, `--model`, `--effort`, or `arb set role`).
   
   ### Git Worktree & Concurrency Rules
   
-  - Planning and exploration can use the current checkout. Before the first implementation edit or writable dispatch, create or reuse a linked Git worktree for the task unless the user explicitly asks to work in the current checkout:
+  - Planning and exploration can use the current checkout. Before creating a linked Git worktree for implementation, verify the base checkout is clean (`git -C "$repo" status --porcelain`) or commit pending baseline edits first so the new worktree branches from the intended commit:
     ```bash
+    git -C "$repo" status --porcelain
     git -C "$repo" worktree list --porcelain
     git -C "$repo" worktree add -b "$task_branch" "$task_tree" "$base"
     ```
@@ -115,7 +118,8 @@ present API estimates as actual charges. Keep JSON intact when requested.
   ```
   
   ### Launch, Waiting & Quota Discipline
-  - Foreground `arb run` and `arb review` already wait. For a live detached job, use one managed `arb wait <id> --json`. Keep the task handle if the host returns asynchronously. Avoid short polling loops. On interruption check the original attempt before resuming observation.
+  - **Single observer per job**: Foreground `arb run`, `arb review`, and `arb gate` already wait for completion. When the host harness backgrounds a foreground `arb` command after its sync threshold (e.g. AGY `run_command` `WaitMsBeforeAsync`), that managed task handle **is** the observer and wakes the host on exit — do **not** set short periodic `NotificationTimeoutSeconds`, do **not** poll `arb status`, and do **not** launch an extra `arb wait` while that background task is alive.
+  - **Timeout & interruption re-attachment**: Use `arb status -C <worktree> --task <id> --json` and one `arb wait <attempt-id> --json` **only** when `--detach` was explicitly used or after the original waiter task terminated early (e.g. stream EOF or waiter timeout) while the attempt is still `running`.
   - **Never pipe `arb` launches through `tail`, `head`, or `grep`**: pipes buffer stdout until EOF and hide liveness. Compact execution traces (160-byte single-line command summaries with command ID, status, exit code, model/session records, and errors) stream live to `<brief>.result.md` — neither host nor workers may read `*.result.md` by default (exclude `-g '!*.result.md'` in directory searches; use targeted `rg` only when diagnosing execution failures). The full final worker conclusion is written atomically to `<brief>.reply.md`.
   - **Empty-reply guard (`exit 3`)**: if an engine exits 0 without a final reply (`EMPTY_REPLY`), treat the thread as unfinished and inspect or `--resume`.
   - **Recovery after interruption**: replay `--submit` or pass `--recover` on `arb run`, or wait by `attempt-id` (`arb wait <id>`).
@@ -149,8 +153,8 @@ present API estimates as actual charges. Keep JSON intact when requested.
      - One row per state-mutating operation and one row per event that invalidates an in-flight action (timeout, disconnect/restart, stale epoch/generation, reordered callback, blocked I/O).
      - Columns: `# | operation or event | shared state it mutates | in-flight actions it invalidates | ordering or lock rule | named test`.
      - Every row must name a concrete test.
-  5. **Constraints**: allowed imports, protected files, backwards-compatibility invariants (e.g. `minSdk`, legacy policy versions).
-  6. **Fixture Rule (whenever golden files or fixtures exist)**: *"Fixtures run under production default configuration. Expected outputs must be derived independently from the spec, never regenerated from the implementation under test, and thresholds/tolerances must keep production values — report disagreements instead of tuning either side."*
+  5. **Constraints**: allowed imports, protected files, backwards-compatibility invariants, and any domain/runtime rules in the target repository's `AGENTS.md` / `CLAUDE.md`.
+  6. **Baseline Test & Production Config Rule**: *"Tests and fixtures must run under active production configuration (never passing only under legacy or test-only defaults). Expected outputs must be derived independently from the spec, never regenerated from the candidate, and pre-existing test inputs, assertions, tolerances, and active test cases must not be shrunk, loosened, or skipped to make checks pass — escalate contradictions instead."*
   7. **In-Sandbox Self-Check Clause**: worker sandboxes block loopback sockets (so daemons like Gradle cannot start inside Codex). Require the worker to: (1) compile changed sources directly against real project jars/types (`kotlinc`, `tsc`, `cargo check`, etc. — never stubs), (2) run touched package unit tests directly (`java -cp`, `pytest`, `bun test`), and (3) check all callers of changed signatures.
   8. **Standing Escalation Clause (last)**: *"If reality contradicts this brief — a missing seam, an incompatible type, or an approach that cannot work — stop and report the contradiction. Do not improvise a redesign or expand scope."*
   
@@ -169,16 +173,18 @@ present API estimates as actual charges. Keep JSON intact when requested.
   3. **Step 2 — Parallel Checks**:
      - **Codex cold-read review**: `arb review --task <id> --brief <impl-brief.md> -C <worktree>` (add `--important` for concurrency/lifecycle/safety waves so Astra runs at `max` effort; pass `--base <rev>` when reviewing committed task history). **Never `--resume` an implementation session to self-review.**
      - **Host gate** (in parallel): `arb gate --task <id> -C <worktree> [--report-dir <dir> --expect-reports <N>] -- <build-and-test-cmd>`.
-     - **Cross-family reviewer subagent (important initial waves ONLY — never fix rounds)**: in parallel, invoke the host's native read-only `reviewer` subagent (`agents/reviewer/SKILL.md`) with the brief path, `.reply.md` path, and diff scope.
+     - **Cross-family reviewer subagent (high-risk initial waves ONLY — never routine waves or fix rounds)**: for concurrency, lock-ordering, state-machine, or safety-arbitration initial waves, optionally invoke the host's native read-only `reviewer` subagent (`agents/reviewer/SKILL.md`) in parallel with the brief path, `.reply.md` path, and diff scope.
   4. **Step 3 — Adjudication, Tiered Re-Review & Hard 2-Round Stop**:
      - **Filter findings for realistic reachability**: review output is decision input, NOT an automatic pass/fail stamp. Only act on defects whose triggering state/input occurs in realistic operation. **Drop** speculative extreme-edge-case nits, synthetic thread-pause/reflection micro-races, and over-defensive hardening demands rather than dispatching fixes for them.
      - **Tiered fix verification (do NOT re-run Codex review on small fixes)**:
-       - **Small / targeted fixes** (guards added at exact reviewer-cited lines, test additions, renames, non-concurrency fixes): after the fix lands, **verify directly in the host with `arb gate` + bounded `git diff` checks and move on — do NOT launch another `arb review`**.
-       - **Substantial / concurrency fixes**: dispatch the fix to `arb run --role implement` (`gpt-6.2-sol@max`, via `--resume <impl-attempt-id>` or a fresh self-contained fix brief), then run `arb gate` + at most **one** follow-up `arb review`.
+       - **Trivial non-logic fixes** (lint, wiring, copy, test-only additions): apply and verify directly with `arb gate` + bounded `git diff` checks — do NOT launch another `arb review`.
+       - **Production logic / concurrency / state-machine fixes**: dispatch to `arb run --role implement` (`gpt-6.2-sol@max`, via `--resume <impl-attempt-id>` or a fresh fix brief) with a committed regression test reproducing the rejected counterexample, then run `arb gate` + at most **one** follow-up `arb review`.
      - **2nd-Hit Full-Enumeration Stop Rule**:
        If a second defect of the same kind hits the same subsystem (e.g. a second lock/callback race in the same runtime class, or a second association miss in the same tracker), **stop point fixes immediately**. Enumerate *every* operation and invalidating event of that subsystem into the Contract Table and dispatch **one comprehensive full-table fix** to `gpt-6.2-sol@max` with one named test per row.
-     - **Hard 2-Round Review Cap (`REVIEW_ROUND_LIMIT`)**:
-       `arb` enforces a default ceiling of **2 completed `cold_review` rounds per task** (`--max-rounds 2`). If Round 2 still flags unresolved architectural blockers, **stop autonomous looping immediately** and present a concise summary of the remaining trade-offs to the user for ruling. Never raise `--max-rounds` without explicit user direction.
+     - **Hard 2-Round Review Cap (`REVIEW_ROUND_LIMIT`) & Post-R2 Closure**:
+       `arb` enforces a default ceiling of **2 completed `cold_review` rounds per task** (`--max-rounds 2`). If Round 2 returns `REJECT` on a localized defect, dispatch the fix + committed counterexample regression test via `arb run --role implement --resume <id>` and verify with `arb gate` (which flags `POST_REJECT_UNTESTED_FIX` if production files changed without test updates and records `unreviewed_delta` files). If Round 2 still flags unresolved architectural blockers, **stop autonomous looping immediately** and present the trade-offs to the user for ruling. Never raise `--max-rounds` without explicit user direction.
+     - **Evidence-Backed Handoff**:
+       Report exact `arb gate` / `arb status` machine fields (`tests_passed`, `tests_skipped`, `tests_failed`, `candidate_hash`, and `reviewCoverage` / `unreviewedFiles`). Never count skipped tests as passed, and never present ephemeral `$TMPDIR` reviewer probes as committed gate regression tests.
   
   ---
   
