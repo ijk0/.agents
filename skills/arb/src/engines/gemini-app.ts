@@ -3,6 +3,7 @@ import { isUtf8 } from "node:buffer";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { deriveArtifactPaths, reviewSuffix } from "../brief.ts";
 import { getArbPaths } from "../config.ts";
 import { ArbGuardError } from "../guard.ts";
@@ -192,8 +193,59 @@ function privateDirectory(directory: string): void {
   directoryInode(directory);
 }
 
-export function setupGeminiLane({ arbHome, skillDir, lane }: { arbHome: string; skillDir: string; lane: string }) {
-  const dir = laneDir(canonicalPath(arbHome), lane);
+const sandboxNodePrefixes = ["/Library/", "/System/", "/bin/", "/opt/", "/sbin/", "/usr/"];
+const workerEvaluators = new Map<string, string>();
+
+export function resolveSandboxedNodeExecutable(): string {
+  const fromPath = (process.env.PATH ?? "").split(path.delimiter)
+    .filter((dir) => /^(?:\/opt|\/usr|\/Library|\/bin|\/sbin)(?:\/|$)/.test(dir))
+    .map((dir) => path.join(dir, "node"));
+  const candidates = [
+    process.env.ARB_GEMINI_NODE_BIN, "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node", ...fromPath,
+  ];
+  for (const candidate of new Set(candidates)) {
+    if (!candidate || /[\r\n]/.test(candidate) || path.resolve(candidate) !== candidate ||
+      !sandboxNodePrefixes.some((prefix) => candidate.startsWith(prefix))) continue;
+    try {
+      const resolved = fs.realpathSync.native(candidate);
+      if (!sandboxNodePrefixes.some((prefix) => resolved.startsWith(prefix)) || !fs.statSync(resolved).isFile()) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // Try the next system installation.
+    }
+  }
+  throw new ArbGuardError("GEMINI_NODE_NOT_FOUND",
+    "Gemini Mac needs Node.js in a system directory allowed by Seatbelt. Set ARB_GEMINI_NODE_BIN to its absolute path.");
+}
+
+async function sandboxedWorkerEvaluator(entrypoint: string): Promise<string> {
+  const cached = workerEvaluators.get(entrypoint);
+  if (cached !== undefined) return cached;
+  const build = await Bun.build({
+    entrypoints: [entrypoint], target: "node", format: "cjs", minify: true, sourcemap: "none",
+  });
+  requirePacket(build.success && build.outputs.length === 1, "Unable to bundle the Gemini MCP worker");
+  const compressed = brotliCompressSync(Buffer.from(await build.outputs[0]!.arrayBuffer()), {
+    params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
+  }).toString("base64");
+  const evaluate = 'Function("require",require("node:zlib").brotliDecompressSync(Buffer.from("' +
+    compressed + '","base64")).toString())(require)';
+  workerEvaluators.set(entrypoint, evaluate);
+  return evaluate;
+}
+
+function quoteShellArgument(value: string): string {
+  return /^[A-Za-z0-9_./-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+export async function setupGeminiLane({ arbHome, skillDir, lane }: { arbHome: string; skillDir: string; lane: string }) {
+  const realArbHome = canonicalPath(arbHome);
+  const dir = laneDir(realArbHome, lane);
+  requirePacket(!/[\r\n]/.test(dir), "The Gemini Mac connection path must fit on one line");
+  const command = resolveSandboxedNodeExecutable();
+  const workerBin = fs.realpathSync.native(path.join(skillDir, "bin", "arb-gemini-worker"));
+  const evaluate = await sandboxedWorkerEvaluator(path.resolve(skillDir, "src", "gemini-worker.mjs"));
   if (!statIfPresent(dir)) {
     privateDirectory(path.dirname(dir));
     const staging = path.join(path.dirname(dir), ".init-" + randomUUID());
@@ -214,13 +266,16 @@ export function setupGeminiLane({ arbHome, skillDir, lane }: { arbHome: string; 
       fs.rmSync(staging, { recursive: true, force: true });
     }
   }
-  const channel = readGeminiChannel(canonicalPath(arbHome), lane);
+  const channel = readGeminiChannel(realArbHome, lane);
+  const args = ["-e", evaluate, "arb-gemini-worker", channel.folder];
   return {
     ...channel,
     name: "Arb " + lane,
     description: "Read-only Arb cross-review for " + lane,
-    command: fs.realpathSync.native(path.join(skillDir, "bin", "arb-gemini-worker")),
-    args: [channel.folder],
+    command,
+    args,
+    commandLine: [command, ...args].map(quoteShellArgument).join(" "),
+    workerBin,
   };
 }
 

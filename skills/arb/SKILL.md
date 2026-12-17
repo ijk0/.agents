@@ -119,10 +119,11 @@ as actual charges. Keep JSON intact when requested.
 
   ### Gemini Mac cross-review
 
-  Create a dedicated Local MCP lane and use the printed command and directory.
-  In a dedicated Gemini Mac Task, keep **Allow full file access** off and connect
-  only the printed `Arb-<12hex>` directory. Leave the existing `main` channel
-  untouched. Start with a synthetic Git fixture that has a tracked text change.
+  Create a dedicated Local MCP lane with `arb gemini setup`. Paste the line below
+  **Command** into Gemini Mac Local MCP settings and keep **Allow full file access**
+  off. The command uses a system installation of Node.js. In a dedicated Gemini
+  Mac Task, connect only the printed `Arb-<12hex>` directory. Start with a
+  synthetic Git fixture that has a tracked text change.
 
   ```sh
   arb gemini setup --lane p1-review

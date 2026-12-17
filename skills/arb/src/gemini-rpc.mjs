@@ -11,7 +11,7 @@ const maxFrameBytes = 8 * 1024 * 1024;
  * @param {{
  *   name: string,
  *   tools: {name: string, description: string, inputSchema: object, annotations: object}[],
- *   call: (name: string, args: Record<string, unknown>, context: {protocol: string, signal: AbortSignal}) => Promise<unknown>
+ *   call: (name: string, args: Record<string, unknown>, context: {protocol: string, sampling: boolean, signal: AbortSignal}) => Promise<unknown>
  * }} options
  */
 export function serve({ name, tools, call }) {
@@ -20,6 +20,7 @@ export function serve({ name, tools, call }) {
   /** @type {Map<string | number, AbortController>} */
   const pending = new Map();
   let sessionProtocol = "";
+  let sessionSampling = false;
 
   /** @param {object} message */
   const write = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
@@ -59,6 +60,7 @@ export function serve({ name, tools, call }) {
       sessionProtocol = typeof requested === "string" && initializedVersions.includes(requested)
         ? requested
         : initializedVersions[0];
+      sessionSampling = isObject(params.capabilities) && isObject(params.capabilities.sampling);
       return write({ id, result: { protocolVersion: sessionProtocol, serverInfo, capabilities } });
     }
 
@@ -91,7 +93,11 @@ export function serve({ name, tools, call }) {
     const controller = new AbortController();
     pending.set(id, controller);
     try {
-      const value = await call(toolName, args, { protocol, signal: controller.signal });
+      const clientCapabilities = meta[namespace + "clientCapabilities"];
+      const sampling = stateless
+        ? isObject(clientCapabilities) && isObject(clientCapabilities.sampling)
+        : sessionSampling;
+      const value = await call(toolName, args, { protocol, sampling, signal: controller.signal });
       if (!controller.signal.aborted) {
         reply({ content: [{ type: "text", text: JSON.stringify(value ?? null) }], isError: false });
       }

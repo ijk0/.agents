@@ -4,7 +4,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   BOX_NAME, JOB_NAME, MAX_PACKET_BYTES, MAX_SUBMISSION_BYTES, REVIEW_INSTRUCTIONS,
-  directoryInode, hasReviewBody, matches, readInputs, readManifest, readTextFile,
+  directoryInode, hasReviewBody, isObject, matches, readInputs, readManifest, readTextFile,
   requirePacket, sha256, statIfPresent,
 } from "./gemini-packet.mjs";
 import { serve } from "./gemini-rpc.mjs";
@@ -43,13 +43,18 @@ const tools = [
 
 /** @param {string} folder */
 function start(folder) {
-  const folderInode = directoryInode(folder);
-  function verifyFolder() {
-    requirePacket(directoryInode(folder) === folderInode, "Connected folder changed");
+  /** @type {string | undefined} */
+  let folderInode;
+  function verifyFolder(expected = folderInode) {
+    const current = directoryInode(folder, folder);
+    requirePacket(expected === undefined || current === expected, "Connected folder changed");
+    return current;
   }
   function activeJob() {
-    verifyFolder();
+    const current = verifyFolder();
     const jobs = fs.readdirSync(folder).filter((entry) => matches(entry, JOB_NAME));
+    verifyFolder(current);
+    folderInode ??= current;
     requirePacket(jobs.length <= 1, "More than one packet in this lane");
     return jobs[0];
   }
@@ -58,13 +63,13 @@ function start(folder) {
   function inspect(job) {
     requirePacket(matches(job, JOB_NAME), "Invalid job name");
     const root = path.join(folder, job);
-    const packet = readManifest(root, job);
-    const inputs = readInputs(root, packet);
+    const packet = readManifest(root, job, undefined, folder);
+    const inputs = readInputs(root, packet, folder);
     const marker = path.join(root, "submit.json");
     const submitted = statIfPresent(marker) !== undefined;
-    if (submitted) readTextFile(marker, MAX_SUBMISSION_BYTES);
+    if (submitted) readTextFile(marker, MAX_SUBMISSION_BYTES, folder);
     verifyFolder();
-    requirePacket(directoryInode(root) === packet.inode, "Job directory changed");
+    requirePacket(directoryInode(root, folder) === packet.inode, "Job directory changed");
     return { ...packet, root, inputs, submitted };
   }
 
@@ -76,13 +81,13 @@ function start(folder) {
     const payloadFile = kind + ".md";
     const lock = path.join(folder, ".submit-" + job + "-" + generation);
     verifyFolder();
-    requirePacket(directoryInode(root) === inode, "Job directory changed");
+    requirePacket(directoryInode(root, folder) === inode, "Job directory changed");
     fs.mkdirSync(lock, { mode: 0o700 });
-    const lockInode = directoryInode(lock);
+    const lockInode = directoryInode(lock, folder);
     try {
-      const current = readManifest(root, job, inode);
+      const current = readManifest(root, job, inode, folder);
       requirePacket(current.raw.equals(packet.raw), "Manifest changed");
-      readInputs(root, current);
+      readInputs(root, current, folder);
       for (const file of ["submit.json", "review.md", "blocked.md"]) {
         requirePacket(!statIfPresent(path.join(root, file)), "Another submission exists");
       }
@@ -96,16 +101,16 @@ function start(folder) {
         payloadSha256: sha256(payload), payloadBytes: payload.length, submittedAt: new Date().toISOString(),
       }), { flag: "wx", mode: 0o600 });
       verifyFolder();
-      requirePacket(directoryInode(root) === inode && directoryInode(lock) === lockInode, "Job or lock changed");
+      requirePacket(directoryInode(root, folder) === inode && directoryInode(lock, folder) === lockInode, "Job or lock changed");
       fs.renameSync(stagePayload, path.join(root, payloadFile));
-      requirePacket(directoryInode(root) === inode, "Job directory changed");
+      requirePacket(directoryInode(root, folder) === inode, "Job directory changed");
       fs.renameSync(stageMarker, marker);
     } finally {
       // The host can retire the job and lock immediately after the marker appears.
       try {
         if (statIfPresent(lock)) {
           verifyFolder();
-          if (directoryInode(lock) === lockInode) fs.rmSync(lock, { recursive: true, force: true });
+          if (directoryInode(lock, folder) === lockInode) fs.rmSync(lock, { recursive: true, force: true });
         }
       } catch (error) {
         if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT") throw error;
@@ -116,10 +121,20 @@ function start(folder) {
 
   serve({
     name: "arb-gemini-worker", tools,
-    async call(name, args, { signal, protocol }) {
+    async call(name, args, { signal, protocol, sampling }) {
       if (name === "arb_capabilities") {
         checkArguments(args, []);
-        return { protocol, folder: "connected", mode: "review", role: "cross_review", jobPresent: Boolean(activeJob()), push: false };
+        const capabilities = { protocol, sampling, mode: "review", role: "cross_review", push: false };
+        try {
+          return { ...capabilities, folder: "connected", jobPresent: Boolean(activeJob()) };
+        } catch (error) {
+          if (!isObject(error) || (error.code !== "ENOENT" && error.code !== "EACCES" && error.code !== "EPERM")) throw error;
+          return {
+            ...capabilities,
+            folder: "unavailable",
+            hint: "Connect only the dedicated Arb- folder in this Mac Task, then check again.",
+          };
+        }
       }
       if (name === "arb_next") {
         checkArguments(args, ["wait_seconds"]);
@@ -195,7 +210,8 @@ function start(folder) {
 
 try {
   const folder = process.argv[2];
-  requirePacket(process.argv.length === 3 && path.isAbsolute(folder) && matches(path.basename(folder), BOX_NAME),
+  requirePacket(process.argv.length === 3 && path.isAbsolute(folder) && path.resolve(folder) === folder &&
+    matches(path.basename(folder), BOX_NAME),
     "Pass one absolute Arb-<12hex> exchange directory");
   start(folder);
 } catch (error) {

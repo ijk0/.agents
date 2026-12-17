@@ -47,27 +47,40 @@ export function inodeOf(stat) {
   return stat.dev + ":" + stat.ino;
 }
 
-/** @param {string} directory */
-export function directoryInode(directory) {
+/** @param {string} directory @param {string} [anchor] */
+export function directoryInode(directory, anchor) {
   requirePacket(path.isAbsolute(directory) && path.resolve(directory) === directory, "Invalid directory path");
-  const { root } = path.parse(directory);
+  const root = anchor ?? path.parse(directory).root;
+  requirePacket(path.isAbsolute(root) && path.resolve(root) === root, "Invalid directory anchor");
+  const relative = path.relative(root, directory);
+  requirePacket(anchor === undefined || (!relative.startsWith("..") && !path.isAbsolute(relative)),
+    "Directory is outside the connected folder");
   let current = root;
   let stat = fs.lstatSync(current, { bigint: true });
-  for (const component of directory.slice(root.length).split("/").filter(Boolean)) {
+  requirePacket(stat.isDirectory() && !stat.isSymbolicLink(), "Expected a directory without symlinks");
+  for (const component of relative.split(path.sep).filter(Boolean)) {
+    const exactName = anchor === undefined || fs.readdirSync(current).includes(component);
     current = path.join(current, component);
+    // Preserve ENOENT when the host retires a packet or its submit lock.
     stat = fs.lstatSync(current, { bigint: true });
+    requirePacket(exactName, "Noncanonical directory path");
     requirePacket(stat.isDirectory() && !stat.isSymbolicLink(), "Expected a directory without symlinks");
   }
   return inodeOf(stat);
 }
 
-/** @param {string} filename @param {number} maxBytes */
-export function readRegularFile(filename, maxBytes) {
+/** @param {string} filename @param {number} maxBytes @param {string} [anchor] */
+export function readRegularFile(filename, maxBytes, anchor) {
   const parent = path.dirname(filename);
-  const parentInode = directoryInode(parent);
+  const parentInode = directoryInode(parent, anchor);
+  if (anchor !== undefined) {
+    requirePacket(fs.readdirSync(parent).includes(path.basename(filename)), "Noncanonical file path");
+  }
   const stat = fs.lstatSync(filename, { bigint: true });
   requirePacket(stat.isFile() && stat.nlink === 1n && stat.size <= maxBytes, "Unsafe or oversized text file");
-  requirePacket(fs.realpathSync.native(filename) === filename, "Noncanonical file path");
+  if (anchor === undefined) {
+    requirePacket(fs.realpathSync.native(filename) === filename, "Noncanonical file path");
+  }
   const fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const opened = fs.fstatSync(fd, { bigint: true });
@@ -80,7 +93,7 @@ export function readRegularFile(filename, maxBytes) {
     const after = fs.fstatSync(fd, { bigint: true });
     const current = fs.lstatSync(filename, { bigint: true });
     requirePacket(
-      directoryInode(parent) === parentInode && after.nlink === 1n && current.nlink === 1n &&
+      directoryInode(parent, anchor) === parentInode && after.nlink === 1n && current.nlink === 1n &&
       inodeOf(current) === inodeOf(opened) && after.size === BigInt(bytes.length) && opened.mtimeNs === after.mtimeNs,
       "File or parent changed while reading",
     );
@@ -90,9 +103,9 @@ export function readRegularFile(filename, maxBytes) {
   }
 }
 
-/** @param {string} filename @param {number} maxBytes */
-export function readTextFile(filename, maxBytes) {
-  const file = readRegularFile(filename, maxBytes);
+/** @param {string} filename @param {number} maxBytes @param {string} [anchor] */
+export function readTextFile(filename, maxBytes, anchor) {
+  const file = readRegularFile(filename, maxBytes, anchor);
   requirePacket(isUtf8(file.bytes) && !file.bytes.includes(0), "Invalid or oversized UTF-8 text");
   return file;
 }
@@ -139,12 +152,12 @@ export function inputDigest(files) {
   return sha256(JSON.stringify(files.map((file) => [file.path, file.bytes, file.sha256]).sort()));
 }
 
-/** @param {string} root @param {string} job @param {string} [expectedInode] */
-export function readManifest(root, job, expectedInode) {
+/** @param {string} root @param {string} job @param {string} [expectedInode] @param {string} [anchor] */
+export function readManifest(root, job, expectedInode, anchor) {
   requirePacket(matches(job, JOB_NAME) && path.basename(root) === job, "Invalid job name");
-  const inode = directoryInode(root);
+  const inode = directoryInode(root, anchor);
   requirePacket(!expectedInode || inode === expectedInode, "Job directory changed");
-  const raw = readTextFile(path.join(root, "manifest.json"), MAX_MANIFEST_BYTES).bytes;
+  const raw = readTextFile(path.join(root, "manifest.json"), MAX_MANIFEST_BYTES, anchor).bytes;
   const value = /** @type {unknown} */ (JSON.parse(raw.toString("utf8")));
   requirePacket(
     isObject(value) && value.protocolVersion === 1 && value.mode === "review" && value.role === "cross_review" &&
@@ -180,15 +193,15 @@ export function readManifest(root, job, expectedInode) {
   return { manifest, raw, inode };
 }
 
-/** @param {string} root @param {ReturnType<typeof readManifest>} packet */
-export function readInputs(root, packet) {
+/** @param {string} root @param {ReturnType<typeof readManifest>} packet @param {string} [anchor] */
+export function readInputs(root, packet, anchor) {
   const inputs = new Map();
   for (const file of packet.manifest.files) {
-    const { bytes } = readTextFile(path.join(root, file.path), MAX_PACKET_BYTES);
+    const { bytes } = readTextFile(path.join(root, file.path), MAX_PACKET_BYTES, anchor);
     requirePacket(bytes.length === file.bytes && sha256(bytes) === file.sha256, "Packet input changed: " + file.path);
     inputs.set(file.path, bytes);
   }
-  requirePacket(directoryInode(root) === packet.inode, "Job directory changed");
+  requirePacket(directoryInode(root, anchor) === packet.inode, "Job directory changed");
   return /** @type {Map<string, Buffer>} */ (inputs);
 }
 

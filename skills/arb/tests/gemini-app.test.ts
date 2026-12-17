@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { ArbDatabase, isPidAlive, openReadonlyDatabase, type AttemptRecord } from "../src/db.ts";
 import { ConfigValidationError, defaultConfig, parseRouteShorthand, validateHostPreset } from "../src/config.ts";
 import { recordAcceptedReply, type GeminiAttempt } from "../src/engines/gemini-app.ts";
+import { directoryInode, readTextFile } from "../src/gemini-packet.mjs";
 import { computeTaskReviewCoverage, serializeCandidateSnapshot } from "../src/review-coverage.ts";
 import { captureCandidateSnapshot, computeProjectSlug } from "../src/tree.ts";
 
@@ -24,6 +25,8 @@ const review = "src/retry.mjs:2 allows an extra request when completed equals li
 interface Connection {
   command: string;
   args: string[];
+  commandLine: string;
+  workerBin: string;
   folder: string;
   lane: string;
 }
@@ -60,14 +63,22 @@ interface Message {
 class McpClient {
   readonly child: ChildProcessWithoutNullStreams;
   private nextId = 0;
-  private readonly pending = new Map<number, (message: Message) => void>();
+  private readonly pending = new Map<number, (message: Message | Error) => void>();
+  private failure: Error | undefined;
   readonly replies: number[] = [];
   private readonly exit: Promise<void>;
 
-  constructor(command: string, args: string[], env: NodeJS.ProcessEnv) {
-    this.child = spawn(command, args, { env, stdio: "pipe" });
-    this.child.stderr.resume();
-    this.exit = new Promise((resolve) => this.child.once("close", () => resolve()));
+  constructor(command: string, args: string[], env: NodeJS.ProcessEnv, cwd?: string) {
+    this.child = spawn(command, args, { cwd, env, stdio: "pipe" });
+    let stderr = "";
+    this.child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    // Subprocess exit provides the status and stderr if it closes stdin during startup.
+    this.child.stdin.on("error", () => {});
+    this.child.on("error", (error) => this.fail(error));
+    this.exit = new Promise((resolve) => this.child.once("close", (code, signal) => {
+      this.fail(new Error("MCP process exited with " + (code === null ? signal : "status " + code) + "\n" + stderr.trim()));
+      resolve();
+    }));
     createInterface({ input: this.child.stdout }).on("line", (line) => {
       const response = JSON.parse(line) as Message & { jsonrpc: string };
       expect(response.jsonrpc).toBe("2.0");
@@ -76,9 +87,18 @@ class McpClient {
     });
   }
 
+  private fail(error: Error): void {
+    this.failure ??= error;
+    for (const reply of this.pending.values()) reply(this.failure);
+  }
+
   send(method: string, params = {}): { id: number; response: Promise<Message> } {
     const id = ++this.nextId;
     const response = new Promise<Message>((resolve, reject) => {
+      if (this.failure) {
+        reject(this.failure);
+        return;
+      }
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error("MCP request timed out: " + method));
@@ -86,10 +106,11 @@ class McpClient {
       this.pending.set(id, (message) => {
         clearTimeout(timer);
         this.pending.delete(id);
-        resolve(message);
+        if (message instanceof Error) reject(message);
+        else resolve(message);
       });
+      this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
-    this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     return { id, response };
   }
 
@@ -129,7 +150,7 @@ class McpClient {
   }
 
   async stop(): Promise<void> {
-    this.child.stdin.end();
+    if (!this.child.stdin.destroyed && !this.child.stdin.writableEnded) this.child.stdin.end();
     await this.exit;
   }
 }
@@ -276,8 +297,8 @@ class Lab {
     return this.query<{ attempt_id: string } | null>("SELECT attempt_id FROM gemini_lanes WHERE lane = ?", lane)?.attempt_id;
   }
 
-  async mcp(connection: Connection, invocation = [connection.command, ...connection.args]): Promise<McpClient> {
-    const client = new McpClient(invocation[0], invocation.slice(1), this.env);
+  async mcp(connection: Connection, invocation = [connection.command, ...connection.args], cwd?: string): Promise<McpClient> {
+    const client = new McpClient(invocation[0], invocation.slice(1), this.env, cwd);
     this.clients.push(client);
     await client.initialize();
     return client;
@@ -333,6 +354,9 @@ test("setup_idempotent_isolated and direct Node, Bun and shell MCP handshakes", 
   expect(results.map((result) => result.code)).toEqual([0, 0]);
   const connection = JSON.parse(results[0].stdout) as Connection;
   expect(JSON.parse(results[1].stdout)).toEqual(connection);
+  expect(connection.workerBin).toBe(fs.realpathSync.native(launcher));
+  expect(connection.args).toEqual(["-e", expect.stringContaining("brotliDecompressSync"), "arb-gemini-worker", connection.folder]);
+  expect(connection.commandLine).not.toContain(skillDir);
   expect(path.basename(connection.folder)).toMatch(/^Arb-[0-9a-f]{12}$/);
   expect(fs.statSync(connection.folder).mode & 0o777).toBe(0o700);
   expect(fs.statSync(path.join(path.dirname(connection.folder), "channel.json")).mode & 0o777).toBe(0o600);
@@ -341,7 +365,10 @@ test("setup_idempotent_isolated and direct Node, Bun and shell MCP handshakes", 
   expect(fs.readdirSync(lab.arbHome)).toEqual(["gemini-mac"]);
   expect(lab.cli(["gemini", "setup"]).stderr).toContain("INVALID_GEMINI_LANE");
   expect(lab.cli(["gemini", "setup", "--lane", "main"]).status).toBe(1);
-  for (const invocation of [[launcher, connection.folder], ["node", worker, connection.folder], ["bun", worker, connection.folder]]) {
+  for (const invocation of [
+    [launcher, connection.folder], ["node", worker, connection.folder], ["bun", worker, connection.folder],
+    [connection.command, ...connection.args],
+  ]) {
     const client = await lab.mcp(connection, invocation);
     const capabilities = await client.tool("arb_capabilities");
     expect(capabilities).toMatchObject({
@@ -355,6 +382,128 @@ test("setup_idempotent_isolated and direct Node, Bun and shell MCP handshakes", 
   }
 });
 
+test("Gemini Mac setup prints a shell-safe Command for a lane path with spaces and quotes", async () => {
+  const env = { ARB_HOME: path.join(lab.root, "review's exchange $ box") };
+  const args = ["gemini", "setup", "--lane", "p1-review"];
+  const json = lab.cli([...args, "--json"], { env });
+  expect(json.status).toBe(0);
+  const connection = JSON.parse(json.stdout) as Connection;
+  const plain = lab.cli(args, { env });
+  expect(plain.status).toBe(0);
+  expect(plain.stdout.trimEnd().split("\n")).toEqual([
+    "Name: Arb p1-review", "Description: Read-only Arb cross-review for p1-review",
+    "Allow full file access: OFF", "Connect only: " + connection.folder, "Command:", connection.commandLine,
+  ]);
+  const client = await lab.mcp(connection, ["/bin/sh", "-c", connection.commandLine], "/");
+  expect(await client.tool("arb_capabilities")).toMatchObject({ body: { folder: "connected" }, isError: false });
+});
+
+for (const state of ["missing", "unreadable"]) {
+  test.skipIf(state === "unreadable" && process.getuid?.() === 0)(
+    "standalone Worker handshakes when its exchange folder is " + state + " and pins it on connection", async () => {
+      const connection = lab.setup();
+      const { folder } = connection;
+      if (state === "missing") fs.rmdirSync(folder);
+      else fs.chmodSync(folder, 0o000);
+
+      let client: McpClient;
+      try {
+        client = await lab.mcp(connection, [connection.workerBin, folder], "/");
+        const { result } = await client.send("initialize", {
+          protocolVersion: "2025-11-25", capabilities: { sampling: {} },
+        }).response;
+        expect(result?.protocolVersion).toBe("2025-11-25");
+        expect((await client.send("tools/list").response).result?.tools?.map((tool) => tool.name))
+          .toEqual(["arb_capabilities", "arb_next", "arb_read", "arb_submit"]);
+        expect(await client.tool("arb_capabilities")).toEqual({
+          body: {
+            protocol: "2025-11-25", sampling: true, folder: "unavailable", mode: "review", role: "cross_review", push: false,
+            hint: "Connect only the dedicated Arb- folder in this Mac Task, then check again.",
+          },
+          isError: false,
+        });
+      } finally {
+        // Connecting restores access without restarting the process.
+        if (state === "missing") fs.mkdirSync(folder, { mode: 0o700 });
+        else fs.chmodSync(folder, 0o700);
+      }
+      expect(await client.tool("arb_capabilities")).toMatchObject({
+        body: { folder: "connected", sampling: true, jobPresent: false }, isError: false,
+      });
+      const jobs = ["Job-0123456789ab", "Job-fedcba987654"].map((name) => path.join(folder, name));
+      for (const job of jobs) fs.mkdirSync(job);
+      expect(await client.tool("arb_capabilities")).toEqual({
+        body: { error: "More than one packet in this lane" }, isError: true,
+      });
+      for (const job of jobs) fs.rmdirSync(job);
+
+      const original = folder + "-original";
+      fs.renameSync(folder, original);
+      fs.mkdirSync(folder, { mode: 0o700 });
+      try {
+        expect(await client.tool("arb_capabilities")).toEqual({
+          body: { error: "Connected folder changed" }, isError: true,
+        });
+      } finally {
+        fs.rmdirSync(folder);
+        fs.renameSync(original, folder);
+      }
+    },
+  );
+}
+
+test("anchored packet reads require exact directory and file names", () => {
+  const { folder } = lab.setup();
+  const parent = path.join(folder, "Read");
+  fs.mkdirSync(parent);
+  const filename = path.join(parent, "Policy.md");
+  fs.writeFileSync(filename, "Policy\n");
+  expect(readTextFile(filename, 128, folder).bytes.toString("utf8")).toBe("Policy\n");
+  const alias = path.join(folder, "read");
+  expect(() => directoryInode(alias, folder)).toThrow(fs.existsSync(alias) ? "Noncanonical directory path" : "ENOENT");
+  expect(() => directoryInode(path.join(folder, "retired"), folder)).toThrow("ENOENT");
+  expect(() => readTextFile(path.join(parent, "policy.md"), 128, folder)).toThrow("Noncanonical file path");
+  expect(() => readTextFile(lab.brief, 128, folder)).toThrow("Directory is outside the connected folder");
+});
+
+test.skipIf(process.platform !== "darwin")("gemini_mac_seatbelt_sandbox_e2e", async () => {
+  const connection = lab.setup();
+  const baseProfile = [
+    "(version 1)",
+    "(deny default)",
+    "(allow sysctl-read)",
+    "(allow process-fork)",
+    '(allow file-read-data file-read-metadata (literal "/"))',
+    '(allow file-read* file-map-executable process-exec* (subpath "/Library") (subpath "/System") (subpath "/bin") (subpath "/dev") (subpath "/etc") (subpath "/mnt") (subpath "/opt") (subpath "/private/etc") (subpath "/sbin") (subpath "/usr"))',
+  ].join("\n");
+  const connect = (profile: string) =>
+    lab.mcp(connection, ["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", connection.commandLine], "/");
+  const settings = await connect(baseProfile);
+  const { result } = await settings.send("tools/list").response;
+  expect(result?.tools?.map((tool) => tool.name)).toEqual(["arb_capabilities", "arb_next", "arb_read", "arb_submit"]);
+  expect(await settings.tool("arb_capabilities")).toMatchObject({
+    body: { folder: "unavailable", push: false }, isError: false,
+  });
+  await settings.stop();
+
+  const attempt = lab.dispatch();
+  const taskProfile = baseProfile + "\n(allow file-read* file-write* (subpath " + JSON.stringify(connection.folder) + "))";
+  const task = await connect(taskProfile);
+  expect(await task.tool("arb_capabilities")).toMatchObject({
+    body: { folder: "connected", jobPresent: true, push: false }, isError: false,
+  });
+  const packet = await task.ready();
+  expect(packet.attemptId).toBe(attempt.attempt_id);
+  expect(await task.tool("arb_read", { job: packet.job, path: "read/" + source })).toMatchObject({
+    body: { text: fs.readFileSync(path.join(lab.repo, source), "utf8") }, isError: false,
+  });
+  const body = review + "\nARB-VERDICT: REJECT";
+  await task.submit(packet.job, body);
+  const finished = lab.wait(attempt);
+  expect(finished).toMatchObject({ status: "completed", verdict: "REJECT" });
+  expect(fs.readFileSync(finished.reply_path, "utf8")).toBe(body + "\n");
+}, 15000);
+
 test("stateless MCP discovery, request limits and cancellation", async () => {
   const connection = lab.setup();
   const client = new McpClient(launcher, [connection.folder], lab.env);
@@ -365,6 +514,12 @@ test("stateless MCP discovery, request limits and cancellation", async () => {
     resultType: "complete",
   });
   expect((await client.send("ping", { _meta: modern }).response).result?.resultType).toBe("complete");
+  const capability = await client.send("tools/call", {
+    name: "arb_capabilities",
+    _meta: { ...modern, "io.modelcontextprotocol/clientCapabilities": { sampling: {} } },
+  }).response;
+  expect(capability.result?.isError).toBe(false);
+  expect(JSON.parse(capability.result!.content![0]!.text)).toMatchObject({ folder: "connected", sampling: true });
   const requests = Array.from({ length: 16 }, () =>
     client.send("tools/call", { _meta: modern, name: "arb_next", arguments: { wait_seconds: 1 } }));
   const next = client.send("tools/call", { _meta: modern, name: "arb_next" });

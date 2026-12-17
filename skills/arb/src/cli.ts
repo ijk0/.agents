@@ -1818,11 +1818,17 @@ export async function main(argv: string[], ctx: CliContext): Promise<number> {
         if (rest.length !== 1 || rest[0] !== "setup") throw new Error("usage: arb gemini setup --lane <name> [--json]");
         const lane = flags.lane;
         validateGeminiLane(lane);
-        const connection = setupGeminiLane({ arbHome: getArbHome(), skillDir: ctx.skillDir, lane });
+        const connection = await setupGeminiLane({ arbHome: getArbHome(), skillDir: ctx.skillDir, lane });
         process.stdout.write(flags.json
           ? JSON.stringify(connection, null, 2) + "\n"
-          : [connection.name, connection.description, "Command " + JSON.stringify(connection.command) + " " +
-            JSON.stringify(connection.folder), "Connect only " + connection.folder, "Allow full file access OFF"].join("\n") + "\n");
+          : [
+            "Name: " + connection.name,
+            "Description: " + connection.description,
+            "Allow full file access: OFF",
+            "Connect only: " + connection.folder,
+            "Command:",
+            connection.commandLine,
+          ].join("\n") + "\n");
         return 0;
       }
       case "review":
