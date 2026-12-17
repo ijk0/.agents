@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { ArbDatabase, isPidAlive, type AttemptRecord } from "../src/db.ts";
+import { ArbDatabase, isPidAlive, openReadonlyDatabase, type AttemptRecord } from "../src/db.ts";
 import { ConfigValidationError, defaultConfig, parseRouteShorthand, validateHostPreset } from "../src/config.ts";
 import { recordAcceptedReply, type GeminiAttempt } from "../src/engines/gemini-app.ts";
 import { computeTaskReviewCoverage, serializeCandidateSnapshot } from "../src/review-coverage.ts";
@@ -260,7 +260,7 @@ class Lab {
   }
 
   query<T>(sql: string, arg?: string): T {
-    const db = new Database(this.dbPath, { readonly: true });
+    const db = openReadonlyDatabase(this.dbPath);
     try {
       return (arg === undefined ? db.query(sql).get() : db.query(sql).get(arg)) as T;
     } finally {

@@ -97,30 +97,38 @@ export interface GateRecord {
  * opaque `SQLITE_CANTOPEN`.
  */
 export function openReadonlyDatabase(dbPath: string): Database {
-  let db: Database | undefined;
-  try {
-    db = new Database(dbPath, { readonly: true });
-    db.query("SELECT name FROM sqlite_master WHERE type='table' LIMIT 1").get();
-    return db;
-  } catch (err) {
+  for (let attempt = 0; ; attempt += 1) {
+    let db: Database | undefined;
     try {
-      db?.close();
-    } catch {
-      // Ignore close error on failed open.
+      db = new Database(dbPath, { readonly: true });
+      db.exec("PRAGMA busy_timeout = 5000;");
+      db.query("SELECT name FROM sqlite_master WHERE type='table' LIMIT 1").get();
+      return db;
+    } catch (err) {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close error on failed open.
+      }
+      const code = (err as { code?: string })?.code ?? "";
+      const msg = err instanceof Error ? err.message : String(err);
+      // WAL recovery can return SQLITE_BUSY_RECOVERY without invoking the busy handler.
+      if (attempt < 8 && (code.startsWith("SQLITE_BUSY") || /database is locked/i.test(msg))) {
+        Bun.sleepSync(25 * (attempt + 1));
+        continue;
+      }
+      if (
+        code === "SQLITE_CANTOPEN" ||
+        code === "SQLITE_READONLY" ||
+        /unable to open database file|readonly|permission denied/i.test(msg)
+      ) {
+        throw new ArbGuardError(
+          "READONLY_DB_ACCESS",
+          `cannot open WAL ledger ${dbPath} in read-only mode (${code || msg}): SQLite WAL requires shared-memory (-shm) access in ${path.dirname(dbPath)}. Run outside a write-restricted sandbox or inspect a consistent 'sqlite3 .backup' snapshot.`,
+        );
+      }
+      throw err;
     }
-    const code = (err as { code?: string })?.code ?? "";
-    const msg = err instanceof Error ? err.message : String(err);
-    if (
-      code === "SQLITE_CANTOPEN" ||
-      code === "SQLITE_READONLY" ||
-      /unable to open database file|readonly|permission denied/i.test(msg)
-    ) {
-      throw new ArbGuardError(
-        "READONLY_DB_ACCESS",
-        `cannot open WAL ledger ${dbPath} in read-only mode (${code || msg}): SQLite WAL requires shared-memory (-shm) access in ${path.dirname(dbPath)}. Run outside a write-restricted sandbox or inspect a consistent 'sqlite3 .backup' snapshot.`,
-      );
-    }
-    throw err;
   }
 }
 
