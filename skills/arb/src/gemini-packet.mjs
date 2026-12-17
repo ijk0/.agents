@@ -192,19 +192,24 @@ export function readInputs(root, packet) {
   return /** @type {Map<string, Buffer>} */ (inputs);
 }
 
+const receiptWords = new Set([
+  "receipt", "done", "ok", "okay", "submitted", "completed", "ack", "acknowledged",
+  "received", "yes", "ready", "finished", "已提交", "已完成", "收到", "完成", "好的",
+]);
+
 /** @param {string} body */
 export function hasReviewBody(body) {
   const wrapping = /^[\p{P}\p{S}\s]+|[\p{P}\p{S}\s]+$/gu;
   return body.split(/\r?\n/).some((raw) => {
     const line = raw.trim()
-      .replace(/^(?:(?:[-*+>]|#{1,6}|\d+[.)])\s+)*/, "")
-      .replace(/^(?:\x60{3,}|~{3,})\s*[\w-]*$/, "")
-      .replace(/[*_\x60\p{Ps}\p{Pe}]/gu, "")
-      .replace(wrapping, "");
-    if (/^(?:ARB-VERDICT|Verdict)(?:\s*[:：]|$)/i.test(line)) return false;
-    const content = line.replace(/^receipt\s*[:：]/i, "").replace(wrapping, "");
-    return Boolean(content) &&
-      !/^(?:ARBREADY-[a-f0-9]+|done|ok|okay|submitted|completed|ack|acknowledged|received)$/i.test(content);
+      .replace(/^(?:(?:[-*+>]|#{1,6}|\d+[.)])\s+)*(?:\[[ xX✓✔✗✘-]\]\s+)?/u, "")
+      .replace(/^(?:\x60{3,}|~{3,})\s*[\w-]*$/, "");
+    const unwrapped = line.replace(/[*_\x60\p{Ps}\p{Pe}\p{Cf}\p{Mn}]/gu, "").replace(wrapping, "");
+    if (/^(?:ARB-VERDICT|Verdict)(?:\s*[:：]|$)/i.test(unwrapped)) return false;
+    return line.replace(/\barbready-[0-9a-f]+\b/gi, " ")
+      .toLowerCase()
+      .split(/[\p{P}\p{S}\p{Cf}\p{Mn}\s]+/u)
+      .some((token) => token.length > 0 && !receiptWords.has(token));
   });
 }
 

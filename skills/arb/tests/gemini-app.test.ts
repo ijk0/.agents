@@ -1083,6 +1083,9 @@ test("scope_guard rejects deleted Stripe and Google credentials and permits ordi
 test("scope_guard rejects local question paths after CJK punctuation and accepts HTTPS URLs", async () => {
   const connection = lab.setup();
   for (const question of [
+    "请检查编译参数 -I/Users/fixture/Projects/retry/include 是否还需要",
+    "请核对 /Applications/Android Studio.app/Contents/jbr/Contents/Home 下的 JDK 兼容性",
+    "请查看 file://localhost/Users/fixture/notes.md",
     "请结合以下本地说明审查：/Users/fixture/Projects/retry/design.md",
     "请查看 file:///Users/fixture/notes.md",
     "请处理【/nix/store/fixture】与限流规则",
@@ -1091,17 +1094,22 @@ test("scope_guard rejects local question paths after CJK punctuation and accepts
     lab.writeScope({ question });
     const refused = lab.cli(lab.args());
     expect(refused.status).toBe(1);
-    expect(refused.stderr).toContain("Review question contains a local absolute path");
+    expect(refused.stderr).toContain("GEMINI_SCOPE_INVALID: Review question contains a local absolute path");
     expect(fs.readdirSync(connection.folder)).toEqual([]);
   }
-  const question = "请检查 https://example.com/Users/fixture/docs.md 和 https://example.com/search?path=/home/fixture";
-  lab.writeScope({ question });
   const client = await lab.mcp(connection);
-  const attempt = lab.dispatch();
-  const packet = await client.ready();
-  expect(packet.files.find((file) => file.path === "TASK.md")?.text).toContain(question);
-  await client.submit(packet.job);
-  expect(lab.wait(attempt).status).toBe("completed");
+  for (const question of [
+    "请检查 https://example.com/Users/fixture/docs.md 和 https://example.com/search?path=/home/fixture",
+    "请核对 src/Users/helper.ts 和 packages/Applications/app.ts，并参考 https://github.com/Users/repo",
+  ]) {
+    lab.writeScope({ question });
+    const attempt = lab.dispatch();
+    const packet = await client.ready();
+    expect(packet.files.find((file) => file.path === "TASK.md")?.text).toContain(question);
+    await client.submit(packet.job);
+    expect(lab.wait(attempt).status).toBe("completed");
+    await eventually(() => lab.laneOwner(connection.lane) === undefined);
+  }
 });
 
 test("scope_guard uses private diff scratch despite an in-tree TMPDIR", () => {
@@ -1247,6 +1255,14 @@ test("reject_blocked_empty_and_receipt protects both the tool and the host", asy
     "[Receipt]: `ARBREADY-aabbccddeeff`.",
     "# [Acknowledged!]\n> Okay.\n`Received`",
     "✓ Completed.\n[ACK]",
+    "- [x] Done.\nARB-VERDICT: ACCEPT",
+    "✔️ Done.\nARB-VERDICT: ACCEPT",
+    "Done ✔️\nARB-VERDICT: ACCEPT",
+    "**OK, done.**\nARB-VERDICT: ACCEPT",
+    "[OK][Done.]",
+    "OK\u200bDone",
+    "收到，已完成。好的。",
+    "✔️ **ARB-VERDICT:** ACCEPT",
   ];
   for (const args of [
     { review: "" }, { review: "  \n " }, { review: "done" }, { review: "ok" }, { review: "submitted" },
@@ -1279,6 +1295,12 @@ test("reject_blocked_empty_and_receipt protects both the tool and the host", asy
     expect(fs.existsSync(attempt.reply_path)).toBe(false);
     await eventually(() => lab.laneOwner(connection.lane) === undefined);
   }
+
+  const findings = lab.dispatch({ brief: lab.anotherBrief("wrapped-findings") });
+  const report = "- [x] " + review + "\nARB-VERDICT: ACCEPT-WITH-FIXES";
+  await client.submit((await client.ready()).job, report);
+  expect(lab.wait(findings)).toMatchObject({ status: "completed", verdict: "ACCEPT-WITH-FIXES" });
+  expect(fs.readFileSync(findings.reply_path, "utf8")).toBe(report + "\n");
 }, 15000);
 
 describe("artifact_zero_write_and_isolation", () => {

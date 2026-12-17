@@ -387,7 +387,7 @@ export class ArbDatabase {
       } catch (err) {
         const code = (err as { code?: string })?.code ?? "";
         const msg = err instanceof Error ? err.message : String(err);
-        if (attempt < 8 && (code === "SQLITE_BUSY" || /database is locked/i.test(msg))) {
+        if (attempt < 8 && (code.startsWith("SQLITE_BUSY") || /database is locked/i.test(msg))) {
           Bun.sleepSync(25 * (attempt + 1));
           continue;
         }
